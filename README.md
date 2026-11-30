@@ -1,5 +1,8 @@
 # Fistful
 
+<img width="640" height="357" alt="image_20261130023302 Medium" src="https://github.com/user-attachments/assets/87c3c43e-d377-42e4-8238-fe42d69f8f6f" />
+
+
 **Profile-guided abstract transformer synthesis for static analysis** — implementing the **SimplyTheBest** methodology from:
 
 > Dominic Kennedy, Xuanyu Peng, Yuyou Fan, John Regehr, Loris D'Antoni, and Ben Greenman.
