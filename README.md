@@ -152,6 +152,30 @@ The test suite verifies:
 - Randomized soundness fuzzing of all built-in per-instruction transformers and brute-force exactness verification of Bitwuzla synthesis (`tests/test_soundness_fuzz.py`)
 - End-to-end false-positive elimination, 0 false negatives on `true_bugs.c`, leave-one-file-out holdout generalization, `clang -std=c99 -Wall -Wextra -Werror` compilation of exported C99 headers, and `rustc --crate-type lib` compilation of exported Rust modules (`tests/test_pipeline_e2e.py`)
 
+### 6. CI-Based Static Analysis Proof Gate (`@gdp-ts/core`)
+
+`proof-gate/` implements a compile-time + lint-time + CI proof-carrying release gate using [`@gdp-ts/core`](https://github.com/rauchg/gdp-ts) (*Ghosts of Departed Proofs* for TypeScript).
+
+No synthesized lookup-table bundle can obtain a release certificate (`emitVerifiedReleaseCertificate`) unless all four independent proofs are minted about the **exact same named artifacts** via `name(...)`:
+
+- `SmtSoundnessVerified<T>` (`proof-gate/src/proofs/smt-soundness.ts`) — every row in `tables.json` passed independent Bitwuzla SMT soundness verification.
+- `CompletenessVerified<C>` (`proof-gate/src/proofs/completeness.ts`) — exhaustive completeness table verification passed with zero counterexamples.
+- `ZeroFalsePositives<T, R>` (`proof-gate/src/proofs/false-positive-free.ts`) — deployed tables `T` eliminated false positives on the safe suite (`alarms === 0`) and match `R`'s audited summary.
+- `ZeroFalseNegatives<T, B>` (`proof-gate/src/proofs/zero-false-negatives.ts`) — deployed tables `T` preserved 100% soundness on `benchmarks/true_bugs.c`.
+
+```bash
+# Produce static analysis evidence bundle
+fistful demo --out out/
+fistful verify-completeness --width 3 --json out/completeness.json
+
+# Run @gdp-ts/core typecheck (including @ts-expect-error negative proof tests in mistakes.ts),
+# ESLint strict preset (@gdp-ts/core/lint/eslint), unit tests, and live CI certificate minting:
+cd proof-gate
+npm ci
+npm run check
+npm run verify -- ../out
+```
+
 ---
 
 ## Module Layout
@@ -164,11 +188,12 @@ The test suite verifies:
 | `src/fistful/smt.py` | Bitwuzla bitvector semantics encoder, model-guided quantifier-free best transformer synthesis, soundness auditor |
 | `src/fistful/tables.py` | `LookupTableTransformer`, SMT-verified input generalization, intra/cross-pattern subsumption pruning, MAX/FAST modes |
 | `src/fistful/base_transformers.py` | Sound built-in per-instruction baseline transformers |
-| `src/fistful/llvm_parser.py` | LLVM 18+ IR parser, Clang C frontend, scalar `mem2reg` SSA promotion, pure diamond ternary-to-`select` lifting |
+| `src/fistful/llvm_parser.py` | LLVM 18–21 IR parser, Clang C frontend, scalar `mem2reg` SSA promotion, pure diamond ternary-to-`select` lifting |
 | `src/fistful/analyzer.py` | Demand-driven analyzer, CFG branch refinement, mining/profiling/deployment hooks, 6 safety checkers |
 | `src/fistful/pipeline.py` | End-to-end SimplyTheBest orchestration & before/after metrics |
 | `src/fistful/codegen.py` | C99 header, Rust `no_std` module, and SARIF 2.1.0 exporters |
 | `src/fistful/cli.py` | `fistful` CLI (`demo`, `pipeline`, `analyze`, `verify-completeness`, `export`) |
+| `proof-gate/` | `@gdp-ts/core` CI proof gate (`proofs/`, `policies/`, `gate/`, `mistakes.ts`, strict ESLint preset) |
 
 ---
 

@@ -190,6 +190,17 @@ def cmd_verify_completeness(args: argparse.Namespace) -> int:
     total = sum(len(v) for v in COMPLETENESS_TABLE.values())
     print(f"Exhaustively verifying {total} completeness entries at bitwidth {args.width}...")
     errs = verify_completeness_table(width=args.width)
+    payload = {
+        "schema": "fistful.completeness.v1",
+        "width": args.width,
+        "entries_checked": total,
+        "errors": errs,
+        "verified": len(errs) == 0,
+    }
+    if args.json:
+        out_p = Path(args.json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if errs:
         for e in errs:
             print(f"  ERROR: {e}", file=sys.stderr)
@@ -229,14 +240,24 @@ def cmd_demo(args: argparse.Namespace) -> int:
     res = run_pipeline(train_mods, config=PipelineConfig(mode=args.mode))
     _print_pipeline_summary(res)
 
+    bug_payload: dict | None = None
     if bug_file.exists():
         bug_mods = [load_ir_file(bug_file)]
         base_bugs = StaticAnalyzer(library=None).analyze_modules(bug_mods)
         dep_bugs = StaticAnalyzer(library=res.library).analyze_modules(bug_mods)
+        bug_payload = {
+            "schema": "fistful.bug_suite.v1",
+            "suite": str(bug_file.name),
+            "total_checks": base_bugs.total_checks,
+            "baseline_alarms": len(base_bugs.alarms),
+            "deployed_alarms": len(dep_bugs.alarms),
+            "zero_false_negatives": len(dep_bugs.alarms) == len(base_bugs.alarms) and len(dep_bugs.alarms) > 0,
+            "alarms": [f.to_dict() for f in dep_bugs.alarms],
+        }
         print("6. Soundness Verification on True-Bug Suite (benchmarks/true_bugs.c)")
         print(f"   Baseline alarms caught : {len(base_bugs.alarms)} / {base_bugs.total_checks}")
         print(f"   Deployed alarms caught : {len(dep_bugs.alarms)} / {dep_bugs.total_checks}")
-        if len(dep_bugs.alarms) == len(base_bugs.alarms):
+        if bug_payload["zero_false_negatives"]:
             print("   PASS: 0 false negatives (100% soundness preserved on real vulnerabilities!)")
         else:
             print("   WARNING: Alarm count differed on true_bugs.c!", file=sys.stderr)
@@ -251,6 +272,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
         (out_dir / "results.sarif").write_text(
             json.dumps(export_sarif(res.deployed), indent=2) + "\n", encoding="utf-8"
         )
+        (out_dir / "report.json").write_text(
+            json.dumps(res.to_dict(), indent=2) + "\n", encoding="utf-8"
+        )
+        if bug_payload is not None:
+            (out_dir / "bug_suite.json").write_text(
+                json.dumps(bug_payload, indent=2) + "\n", encoding="utf-8"
+            )
         print(f"\nExported demo artifacts to {out_dir}/")
 
     return 0
@@ -287,6 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_vc = sub.add_parser("verify-completeness", help="Exhaustively verify forward/backward completeness table")
     p_vc.add_argument("--width", type=int, default=3, help="Bitwidth for exhaustive check (default: 3)")
+    p_vc.add_argument("--json", help="Optional path to write JSON completeness evidence")
     p_vc.set_defaults(func=cmd_verify_completeness)
 
     p_ex = sub.add_parser("export", help="Export tables.json to C99 header or Rust no_std module")

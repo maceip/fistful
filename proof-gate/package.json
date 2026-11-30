@@ -1,0 +1,23 @@
+{
+  "name": "@fistful/proof-gate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CI-based static analysis release proof gate using @gdp-ts/core (Ghosts of Departed Proofs)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src/",
+    "verify": "node src/ci-verify.ts",
+    "test": "node --test src/gate.test.ts",
+    "check": "npm run typecheck && npm run lint && npm test"
+  },
+  "dependencies": {
+    "@gdp-ts/core": "^0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "eslint": "^9.20.0",
+    "typescript": "^5.8.0",
+    "typescript-eslint": "^8.24.0"
+  }
+}

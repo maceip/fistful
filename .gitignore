@@ -8,3 +8,4 @@ build/
 venv/
 *.ll.tmp
 out/
+node_modules/

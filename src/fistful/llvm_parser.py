@@ -269,9 +269,9 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
 
     # 4. getelementptr
     if rhs.startswith("getelementptr "):
-        # getelementptr [inbounds] [16 x i32], ptr %5, i64 0, i64 %26
+        # getelementptr [inbounds] [nuw] [nusw] [16 x i32], ptr %5, i64 0, i64 %26
         m_arr = re.match(
-            r"getelementptr\s+(?:inbounds\s+)?\[(\d+)\s+x\s+([^\]]+)\],\s*ptr\s+([^,]+),\s*(.+)",
+            r"getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*\[(\d+)\s+x\s+([^\]]+)\],\s*ptr\s+([^,]+),\s*(.+)",
             rhs,
         )
         if m_arr:
@@ -294,8 +294,11 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
                 line_no=line_no,
                 raw=clean,
             )
-        # Scalar/pointer GEP: getelementptr [inbounds] i32, ptr %p, i64 %idx
-        m_ptr = re.match(r"getelementptr\s+(?:inbounds\s+)?([^,]+),\s*ptr\s+([^,]+),\s*(i\d+)\s+([^,]+)", rhs)
+        # Scalar/pointer GEP: getelementptr [inbounds] [nuw] [nusw] i32, ptr %p, i64 %idx
+        m_ptr = re.match(
+            r"getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*([^,]+),\s*ptr\s+([^,]+),\s*(i\d+)\s+([^,]+)",
+            rhs,
+        )
         if m_ptr:
             base = SSARef(m_ptr.group(2).strip(), 0)
             iw = _parse_int_width(m_ptr.group(3))
@@ -333,8 +336,11 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
                 raw=clean,
             )
 
-    # 6. icmp
-    m_icmp = re.match(r"^icmp\s+(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+(i\d+)\s+([^,]+),\s*(.+)$", rhs)
+    # 6. icmp (including LLVM 20+ `samesign`)
+    m_icmp = re.match(
+        r"^icmp\s+(?:samesign\s+)?(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+(i\d+)\s+([^,]+),\s*(.+)$",
+        rhs,
+    )
     if m_icmp:
         pred = m_icmp.group(1)
         w = _parse_int_width(m_icmp.group(2))
@@ -357,7 +363,7 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
         c = _parse_operand(m_sel.group(1), 1)
         w = _parse_int_width(m_sel.group(2))
         t = _parse_operand(m_sel.group(3), w)
-        f = _parse_operand(m_sel.group(4), w)
+        f = _parse_operand(m_sel.group(5), w)
         return IRInst(
             result=result,
             kind="op",
@@ -368,8 +374,8 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
             raw=clean,
         )
 
-    # 8. zext / sext / trunc
-    m_cast = re.match(r"^(zext|sext|trunc)\s+(?:nneg\s+)?(i\d+)\s+(.+?)\s+to\s+(i\d+)$", rhs)
+    # 8. zext / sext / trunc (including LLVM 19+ `nneg`, `nuw`, `nsw`)
+    m_cast = re.match(r"^(zext|sext|trunc)\s+(?:(?:nneg|nuw|nsw)\s+)*(i\d+)\s+(.+?)\s+to\s+(i\d+)$", rhs)
     if m_cast:
         cname = m_cast.group(1)
         src_w = _parse_int_width(m_cast.group(2))

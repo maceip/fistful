@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  test:
+  static-analysis-synthesis:
+    name: Fistful Static Analysis & Bitwuzla SMT Verification
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +18,51 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang
       - name: Install fistful
         run: pip install -e ".[dev]"
-      - name: Run test suite
+      - name: Run Python test & soundness fuzz suite
         run: pytest
-      - name: Run demo showcase
-        run: fistful demo
+      - name: Run SimplyTheBest demo & export evidence bundle
+        run: |
+          fistful demo --out out/
+          fistful verify-completeness --width 3 --json out/completeness.json
+      - name: Upload static analysis evidence bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fistful-evidence
+          path: out/
+
+  gdp-ts-proof-gate:
+    name: "@gdp-ts/core Proof-Carrying CI Gate"
+    needs: static-analysis-synthesis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: proof-gate/package-lock.json
+      - name: Download static analysis evidence bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: fistful-evidence
+          path: out/
+      - name: Install @gdp-ts/core proof-gate dependencies
+        working-directory: proof-gate
+        run: npm ci
+      - name: Typecheck proofs & compile-time negative tests (mistakes.ts)
+        working-directory: proof-gate
+        run: npm run typecheck
+      - name: Lint proof boundaries (@gdp-ts/core/lint/eslint strict mode)
+        working-directory: proof-gate
+        run: npm run lint
+      - name: Run proof-gate negative evidence unit tests
+        working-directory: proof-gate
+        run: npm test
+      - name: Mint @gdp-ts/core release certificate from CI evidence
+        working-directory: proof-gate
+        run: npm run verify -- ../out
+      - name: Upload verified release certificate
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdp-release-certificate
+          path: out/gdp-release-certificate.json

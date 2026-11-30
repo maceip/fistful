@@ -106,3 +106,33 @@ def test_fast_mode_filtering() -> None:
     )
     assert res_fast.library.total_rows <= res_max.library.total_rows
     assert len(res_fast.eliminated_alarms) > 0
+
+
+def test_llvm19_gep_nuw_and_samesign_compat() -> None:
+    """Regression test for LLVM 19/20+ `getelementptr inbounds nuw`, `icmp samesign`, `trunc nuw`."""
+    from fistful.llvm_parser import parse_llvm_ir
+
+    ir = """
+define i32 @llvm19_gep(i32 %x) {
+entry:
+  %buf = alloca [16 x i32], align 16
+  %cmp = icmp samesign ult i32 %x, 16
+  %sel = select i1 %cmp, i32 %x, i32 0
+  %ext = zext nneg i32 %sel to i64
+  %ptr = getelementptr inbounds nuw [16 x i32], ptr %buf, i64 0, i64 %ext
+  %v = load i32, ptr %ptr, align 4
+  ret i32 %v
+}
+"""
+    mod = parse_llvm_ir(ir, source_file="llvm19_compat.ll")
+    geps = [i for i in mod.functions[0].all_insts() if i.kind == "gep"]
+    assert len(geps) == 1
+    assert geps[0].extra["array_len"] == 16
+    assert str(geps[0].args[1]) == "%ext"
+
+    # Baseline must flag potential OOB on %ext (NOT falsely pass by reading i64 0!)
+    res = run_pipeline([mod], config=PipelineConfig(mode="max"))
+    assert len(res.baseline.alarms) == 1
+    assert len(res.deployed.alarms) == 0
+    assert len(res.eliminated_alarms) == 1
+
