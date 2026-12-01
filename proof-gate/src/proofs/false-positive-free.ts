@@ -1,12 +1,9 @@
 /**
  * Trusted prover module: ZeroFalsePositives<T, R>.
  *
- * Verifies that deploying table artifact `T` onto the safe benchmark suite
- * produced pipeline report `R` with:
- *   - zero remaining alarms (`deployedAlarms === 0`)
- *   - strictly positive false-positive elimination (`eliminatedFalsePositives > 0`)
- *   - exact match between `T`'s table/row counts and `R`'s audited library summary
- *   - zero SMT audit failures in `R`
+ * Cryptographically binds `T` (`tables.json`) to `R` (`report.json`) via SHA-256
+ * (`T.sha256 === R.tablesSha256`) and verifies zero remaining alarms, independent
+ * 2w-bit LangRef auditor execution, and exact item counts.
  */
 
 import { defineProof, type Named, type Proof } from "@gdp-ts/core";
@@ -22,16 +19,31 @@ export function proveFalsePositiveFree<T, R>(
 ): ZeroFalsePositives<T, R> | null {
   const t = tables.value;
   const r = report.value;
+  if (t.sha256 !== r.tablesSha256) {
+    return null;
+  }
   if (r.deployedChecks <= 0 || r.deployedAlarms !== 0) {
     return null;
   }
-  if (r.eliminatedFalsePositives <= 0 || r.deployedSafe !== r.deployedChecks) {
+  if (
+    r.eliminatedFalsePositives <= 0 ||
+    r.deployedSafe + r.deployedUnreachable !== r.deployedChecks
+  ) {
     return null;
   }
-  if (r.failedVerifications !== 0 || r.verifiedEntries !== t.totalRows) {
+  const totalItems = t.totalRows + t.totalParametricRules;
+  if (
+    !r.independentAuditorUsed ||
+    r.failedVerifications !== 0 ||
+    r.verifiedEntries !== totalItems
+  ) {
     return null;
   }
-  if (r.libraryTables !== t.totalTables || r.libraryRows !== t.totalRows) {
+  if (
+    r.libraryTables !== t.totalTables ||
+    r.libraryRows !== t.totalRows ||
+    r.libraryParametricRules !== t.totalParametricRules
+  ) {
     return null;
   }
   return ZeroFalsePositives.prove(tables, report);

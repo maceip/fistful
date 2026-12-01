@@ -4,7 +4,7 @@ Implements:
   - Definition 3.8 (Pattern: acyclic SSA fragment with free variables & SSA sharing)
   - Definition 3.10 (Pattern matching pat1 ⪯ pat2 with substitution θ)
   - Section 4.1 (Pattern schema with i1 / iN types & flagged operators as distinct Ops)
-  - Section 4.2.2 (Canonicalization: commutative sorting, ICmp normalization, alpha-renaming)
+  - Section 4.2.2 (Exact canonicalization: commutative sorting, ICmp flips, alpha-renaming)
   - Figure 3 (Shortest leaf-to-root effective depth per pattern operand)
 """
 
@@ -12,18 +12,18 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from .domains import bitmask, signed_max, signed_min, to_signed, to_unsigned
 
 
-class NodeType(str, Enum):
+class NodeType(StrEnum):
     INT = "iN"
     BOOL = "i1"
 
 
-class Op(str, Enum):
+class Op(StrEnum):
     # Arithmetic (flags as distinct operators, Section 4.1)
     ADD = "add"
     ADD_NSW = "add_nsw"
@@ -77,15 +77,16 @@ class Op(str, Enum):
     ICMP_SGE = "icmp_sge"
 
     # Select & casts
-    SELECT = "select"  # (i1, iN, iN) -> iN
-    ZEXT = "zext"      # i1 -> iN
-    SEXT = "sext"      # i1 -> iN
-    TRUNC = "trunc"    # iN -> i1
+    SELECT = "select"    # (i1, iN, iN) -> iN
+    ZEXT = "zext"        # i1 -> iN
+    SEXT = "sext"        # i1 -> iN
+    TRUNC = "trunc"      # iN -> i1
 
     # Unary & intrinsics
     NEG = "neg"
     NOT = "not"
-    ABS = "abs"
+    ABS = "abs"          # @llvm.abs(x, i1 false) — wraps INT_MIN -> INT_MIN
+    ABS_NSW = "abs_nsw"  # @llvm.abs(x, i1 true)  — poison on INT_MIN
     UMIN = "umin"
     UMAX = "umax"
     SMIN = "smin"
@@ -115,7 +116,7 @@ ICMP_OPS: frozenset[Op] = frozenset({
 
 
 def op_arity(op: Op) -> int:
-    if op in (Op.ZEXT, Op.SEXT, Op.TRUNC, Op.NEG, Op.NOT, Op.ABS):
+    if op in (Op.ZEXT, Op.SEXT, Op.TRUNC, Op.NEG, Op.NOT, Op.ABS, Op.ABS_NSW):
         return 1
     if op is Op.SELECT:
         return 3
@@ -131,9 +132,7 @@ def op_result_type(op: Op) -> NodeType:
 def op_arg_types(op: Op) -> tuple[NodeType, ...]:
     if op in (Op.ZEXT, Op.SEXT):
         return (NodeType.BOOL,)
-    if op is Op.TRUNC:
-        return (NodeType.INT,)
-    if op in (Op.NEG, Op.NOT, Op.ABS):
+    if op in (Op.TRUNC, Op.NEG, Op.NOT, Op.ABS, Op.ABS_NSW):
         return (NodeType.INT,)
     if op is Op.SELECT:
         return (NodeType.BOOL, NodeType.INT, NodeType.INT)
@@ -252,7 +251,9 @@ class Pattern:
 
         if not shared_internal:
             return fmt(self.root)
-        lets = "; ".join(f"{n.id} = {fmt(n.id, allow_expand_shared=True)}" for n in shared_internal)
+        lets = "; ".join(
+            f"{n.id} = {fmt(n.id, allow_expand_shared=True)}" for n in shared_internal
+        )
         return f"let {lets} in {fmt(self.root)}"
 
     def canonical_key(self) -> str:
@@ -303,7 +304,6 @@ class PatternBuilder:
         return nid
 
     def build(self, root: str) -> Pattern:
-        # Keep only reachable nodes and inputs in topological order
         nmap = {n.id: n for n in self._nodes}
         imap = {i.name: i for i in self._inputs}
         visited: set[str] = set()
@@ -332,24 +332,28 @@ class PatternBuilder:
 
 
 def canonicalize_pattern(pat: Pattern) -> Pattern:
-    """Canonicalize pattern per SimplyTheBest Section 4.2.2:
+    """Canonicalize pattern per SimplyTheBest Section 4.2.2 with exact tie-breaking:
 
     1. Normalize ICmp predicate directions (ugt->ult, uge->ule, sgt->slt, sge->sle).
-    2. Sort children of commutative operators by canonical subtree structure.
-    3. Alpha-rename inputs and internal SSA nodes by first use in canonical traversal.
+    2. Color leaves and internal nodes by operator + use-multiplicity signature, sorting
+       distinct commutative children deterministically.
+    3. For any remaining structurally symmetric commutative ties (up to 8 tied nodes),
+       search all 2^k swap combinations and choose the lexicographically minimal
+       alpha-renamed canonical Pattern — guaranteeing exact graph-isomorphic keys.
     """
     nmap = pat.node_map
     imap = pat.input_map
+    uses = pat.use_counts()
 
-    # First pass: normalize ICmp flips and compute structural signatures for sorting.
     norm_ops: dict[str, tuple[Op, tuple[str, ...]]] = {}
     sig_cache: dict[str, str] = {}
+    tied_nodes: list[str] = []
 
     def compute_sig(ref: str) -> str:
         if ref in sig_cache:
             return sig_cache[ref]
         if ref in imap:
-            sig = f"VAR({imap[ref].ty.value})"
+            sig = f"VAR({imap[ref].ty.value},u={uses.get(ref, 0)})"
             sig_cache[ref] = sig
             return sig
         node = nmap[ref]
@@ -360,43 +364,67 @@ def canonicalize_pattern(pat: Pattern) -> Pattern:
             args = [args[1], args[0]]
         child_sigs = [compute_sig(a) for a in args]
         if op in COMMUTATIVE_OPS and len(args) == 2:
-            # Break ties deterministically by structural signature, then original arg id
-            if (child_sigs[1], args[1]) < (child_sigs[0], args[0]):
+            if child_sigs[1] < child_sigs[0]:
                 args = [args[1], args[0]]
                 child_sigs = [child_sigs[1], child_sigs[0]]
+            elif child_sigs[0] == child_sigs[1] and args[0] != args[1]:
+                tied_nodes.append(ref)
         norm_ops[ref] = (op, tuple(args))
-        sig = f"{op.value}({','.join(child_sigs)})"
+        sig = f"{op.value}[u={uses.get(ref, 0)}]({','.join(child_sigs)})"
         sig_cache[ref] = sig
         return sig
 
     compute_sig(pat.root)
 
-    # Second pass: alpha-rename inputs & internal nodes by canonical pre-order first-use.
-    var_rename: dict[str, str] = {}
-    node_rename: dict[str, str] = {}
-    new_inputs: list[PatternInput] = []
-    new_nodes: list[PatternNode] = []
-    visited: set[str] = set()
+    def build_alpha_renamed(swap_set: set[str]) -> Pattern:
+        var_rename: dict[str, str] = {}
+        node_rename: dict[str, str] = {}
+        new_inputs: list[PatternInput] = []
+        new_nodes: list[PatternNode] = []
+        visited: set[str] = set()
 
-    def emit(ref: str) -> str:
-        if ref in imap:
-            if ref not in var_rename:
-                new_name = f"x{len(var_rename)}"
-                var_rename[ref] = new_name
-                new_inputs.append(PatternInput(new_name, imap[ref].ty))
-            return var_rename[ref]
-        if ref in visited:
-            return node_rename[ref]
-        visited.add(ref)
-        op, args = norm_ops[ref]
-        mapped_args = tuple(emit(a) for a in args)
-        new_id = f"v{len(node_rename)}"
-        node_rename[ref] = new_id
-        new_nodes.append(PatternNode(new_id, op, mapped_args, nmap[ref].ty))
-        return new_id
+        def emit(ref: str) -> str:
+            if ref in imap:
+                if ref not in var_rename:
+                    new_name = f"x{len(var_rename)}"
+                    var_rename[ref] = new_name
+                    new_inputs.append(PatternInput(new_name, imap[ref].ty))
+                return var_rename[ref]
+            if ref in visited:
+                return node_rename[ref]
+            visited.add(ref)
+            op, args = norm_ops[ref]
+            if ref in swap_set and len(args) == 2:
+                args = (args[1], args[0])
+            mapped_args = tuple(emit(a) for a in args)
+            new_id = f"v{len(node_rename)}"
+            node_rename[ref] = new_id
+            new_nodes.append(PatternNode(new_id, op, mapped_args, nmap[ref].ty))
+            return new_id
 
-    new_root = emit(pat.root)
-    return Pattern(inputs=tuple(new_inputs), nodes=tuple(new_nodes), root=new_root)
+        new_root = emit(pat.root)
+        return Pattern(inputs=tuple(new_inputs), nodes=tuple(new_nodes), root=new_root)
+
+    if not tied_nodes:
+        return build_alpha_renamed(set())
+
+    # Exact canonical minimum over symmetric commutative ties (capped at 8 -> 256 candidates)
+    bounded_ties = tied_nodes[:8]
+    best_pat: Pattern | None = None
+    best_key: tuple[str, tuple[tuple[str, tuple[str, ...]], ...]] | None = None
+    for mask in range(1 << len(bounded_ties)):
+        swaps = {bounded_ties[i] for i in range(len(bounded_ties)) if (mask >> i) & 1}
+        cand = build_alpha_renamed(swaps)
+        cand_key = (
+            cand.format_expr(),
+            tuple((n.op.value, n.args) for n in cand.nodes),
+        )
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_pat = cand
+
+    assert best_pat is not None
+    return best_pat
 
 
 def extract_subpattern(pat: Pattern, root_ref: str) -> Pattern:
@@ -417,10 +445,9 @@ def extract_subpattern(pat: Pattern, root_ref: str) -> Pattern:
             for a in n.args:
                 dfs(a)
             nodes.append(n)
-        elif ref in imap:
-            if ref not in seen_in:
-                seen_in.add(ref)
-                inputs.append(imap[ref])
+        elif ref in imap and ref not in seen_in:
+            seen_in.add(ref)
+            inputs.append(imap[ref])
 
     dfs(root_ref)
     return Pattern(inputs=tuple(inputs), nodes=tuple(nodes), root=root_ref)
@@ -442,7 +469,6 @@ def match_pattern(pat: Pattern, target: Pattern) -> dict[str, str] | None:
         return t_nmap[t_ref].ty if t_ref in t_nmap else t_imap[t_ref].ty
 
     def unify(p_ref: str, t_ref: str, subst: dict[str, str]) -> list[dict[str, str]]:
-        # Free variable in pattern
         if p_ref in p_imap:
             if p_imap[p_ref].ty != ref_type_in_target(t_ref):
                 return []
@@ -452,13 +478,11 @@ def match_pattern(pat: Pattern, target: Pattern) -> dict[str, str] | None:
             nxt[p_ref] = t_ref
             return [nxt]
 
-        # Internal node in pattern must match internal node in target
         if t_ref not in t_nmap:
             return []
         pn = p_nmap[p_ref]
         tn = t_nmap[t_ref]
 
-        # Collect candidate argument alignments (direct, flipped ICmp, or commutative swap)
         alignments: list[tuple[str, ...]] = []
         if pn.op == tn.op:
             alignments.append(tn.args)
@@ -470,7 +494,7 @@ def match_pattern(pat: Pattern, target: Pattern) -> dict[str, str] | None:
         results: list[dict[str, str]] = []
         for t_args in alignments:
             states = [subst]
-            for pa, ta in zip(pn.args, t_args):
+            for pa, ta in zip(pn.args, t_args, strict=True):
                 next_states: list[dict[str, str]] = []
                 for st in states:
                     next_states.extend(unify(pa, ta, st))
@@ -537,7 +561,6 @@ def eval_concrete_op(op: Op, args: tuple[int, ...], width: int) -> int | None:
         sa, sb = to_signed(args[0], width), to_signed(args[1], width)
         if sb == 0 or (sa == smin and sb == -1):
             return None
-        # Truncating toward zero (C/LLVM semantics)
         q = int(abs(sa) // abs(sb))
         if (sa < 0) ^ (sb < 0):
             q = -q
@@ -640,8 +663,10 @@ def eval_concrete_op(op: Op, args: tuple[int, ...], width: int) -> int | None:
         return (-args[0]) & m
     if op is Op.NOT:
         return (~args[0]) & m
-    if op is Op.ABS:
+    if op in (Op.ABS, Op.ABS_NSW):
         sa = to_signed(args[0], width)
+        if op is Op.ABS_NSW and sa == smin:
+            return None
         return to_unsigned(-sa if sa < 0 else sa, width)
     if op is Op.UMIN:
         return min(args[0] & m, args[1] & m)
@@ -672,5 +697,9 @@ def eval_concrete_pattern(pat: Pattern, env: dict[str, int], width: int) -> int 
         if any(v is None for v in arg_vals):
             vals[node.id] = None
             continue
-        vals[node.id] = eval_concrete_op(node.op, tuple(int(v) for v in arg_vals), width)
+        vals[node.id] = eval_concrete_op(
+            node.op,
+            tuple(int(v) for v in arg_vals if v is not None),
+            width,
+        )
     return vals[pat.root]

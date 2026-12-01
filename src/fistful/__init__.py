@@ -14,8 +14,8 @@ from .domains import DomainKind, KnownBits, ReducedProduct, SConstRange, UConstR
 __all__ = [
     "DomainKind",
     "KnownBits",
-    "UConstRange",
-    "SConstRange",
     "ReducedProduct",
+    "SConstRange",
+    "UConstRange",
 ]
 __version__ = "0.1.0"

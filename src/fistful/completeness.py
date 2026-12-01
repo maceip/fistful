@@ -4,14 +4,15 @@ Implements:
   - Definition 4.1 (Forward and backward completeness of an operation for a domain)
   - Corollary 4.2 (Completeness of best sequential composition)
   - Definition 4.3 (Pattern reduction: cutting complete non-shared SSA edges)
-  - Automated finite-width completeness verifier & counterexample finder
+  - Exhaustive finite-width completeness verifier & counterexample finder (all arities)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
 
-from .domains import DomainKind, KnownBits, SConstRange, UConstRange, bitmask, to_unsigned
+from .domains import DomainKind, DomainVal, KnownBits, SConstRange, UConstRange, bitmask
 from .ir import (
     NodeType,
     Op,
@@ -31,12 +32,9 @@ class OpCompleteness:
     """Completeness classification of an operator for a single abstract domain."""
 
     forward: bool
-    backward_args: frozenset[int]  # argument indices where op is backward complete
+    backward_args: frozenset[int]
 
 
-# Verified completeness table across KnownBits, UConstRange, SConstRange.
-# Conservative by construction: only provably complete operations are marked True.
-# Use `verify_completeness_table()` to exhaustively check every entry at fixed width.
 COMPLETENESS_TABLE: dict[DomainKind, dict[Op, OpCompleteness]] = {
     DomainKind.KNOWN_BITS: {
         # Bit-independent operators are both forward and backward complete in KnownBits
@@ -51,8 +49,8 @@ COMPLETENESS_TABLE: dict[DomainKind, dict[Op, OpCompleteness]] = {
         Op.SELECT: OpCompleteness(forward=False, backward_args=frozenset({0, 1, 2})),
     },
     DomainKind.UCONST_RANGE: {
-        # Note: add_nuw / sub_nuw are forward-complete but NOT backward-complete
-        # because poison filtering can exclude an endpoint while an interior hole survives!
+        # add_nuw / sub_nuw are forward-complete but NOT backward-complete
+        # because poison filtering can exclude an endpoint while an interior hole survives.
         Op.ADD_NUW: OpCompleteness(forward=True, backward_args=frozenset()),
         Op.SUB_NUW: OpCompleteness(forward=True, backward_args=frozenset()),
         Op.UMIN: OpCompleteness(forward=True, backward_args=frozenset({0, 1})),
@@ -127,13 +125,11 @@ def _split_at_edge(
     nmap = pat.node_map
     imap = pat.input_map
 
-    # Producer subpattern rooted at producer_id
     prod_refs = _reachable_refs(pat, producer_id)
     prod_nodes = tuple(n for n in pat.nodes if n.id in prod_refs)
     prod_inputs = tuple(i for i in pat.inputs if i.name in prod_refs)
     rho_prod = Pattern(inputs=prod_inputs, nodes=prod_nodes, root=producer_id)
 
-    # Consumer subpattern: replace producer_id at (consumer_id, arg_idx) with a fresh input
     fresh_name = f"cut_{producer_id}"
     while fresh_name in imap or fresh_name in nmap:
         fresh_name = f"_{fresh_name}"
@@ -148,7 +144,6 @@ def _split_at_edge(
         else:
             new_nodes_all.append(n)
 
-    # Keep only nodes/inputs reachable from pat.root in consumer side
     new_nmap = {n.id: n for n in new_nodes_all}
     con_refs: set[str] = set()
     stack = [pat.root]
@@ -161,7 +156,8 @@ def _split_at_edge(
             stack.extend(new_nmap[cur].args)
 
     con_nodes = tuple(n for n in new_nodes_all if n.id in con_refs)
-    con_inputs = tuple(i for i in pat.inputs if i.name in con_refs) + (
+    con_inputs = (
+        *tuple(i for i in pat.inputs if i.name in con_refs),
         PatternInput(fresh_name, fresh_ty),
     )
     rho_con = Pattern(inputs=con_inputs, nodes=con_nodes, root=pat.root)
@@ -169,15 +165,7 @@ def _split_at_edge(
 
 
 def _find_cuttable_edge(pat: Pattern, domain: DomainKind) -> tuple[str, str, int] | None:
-    """Find a cuttable complete internal SSA use (producer_id, consumer_id, arg_idx).
-
-    Per Section 4.2.1:
-      - producer_id is an internal instruction node
-      - the use (producer_id -> consumer_id at arg_idx) is complete
-      - producer_id has no other uses (use_count == 1)
-      - the subpattern rooted at producer_id shares NO pattern input with the rest of pat
-        (nor any other internal node used outside the producer subpattern).
-    """
+    """Find a cuttable complete internal SSA use (producer_id, consumer_id, arg_idx)."""
     nmap = pat.node_map
     uses = pat.use_counts()
 
@@ -191,9 +179,7 @@ def _find_cuttable_edge(pat: Pattern, domain: DomainKind) -> tuple[str, str, int
             if not is_use_complete(prod_node.op, node.op, idx, domain):
                 continue
 
-            # Check isolation: nothing inside prod_refs (except arg itself) is used outside prod_refs
             prod_refs = _reachable_refs(pat, arg)
-            # Check consumer side reachability if we cut this edge
             outside_refs: set[str] = set()
             for other in pat.nodes:
                 if other.id in prod_refs:
@@ -214,13 +200,7 @@ def _is_trivial_single_inst(pat: Pattern) -> bool:
 
 
 def reduce_pattern(pat: Pattern, domain: DomainKind) -> list[Pattern]:
-    """Pattern reduction (Definition 4.3, Section 4.2.1).
-
-    For KnownBits (recursive queries): returns all non-trivial reduced subpatterns
-    from both producer and consumer sides.
-    For UConstRange / SConstRange (non-recursive root-only queries): removes only
-    producers that reduce to ∅, ensuring every returned pattern retains the root.
-    """
+    """Pattern reduction (Definition 4.3, Section 4.2.1)."""
     if _is_trivial_single_inst(pat):
         return []
 
@@ -233,8 +213,6 @@ def reduce_pattern(pat: Pattern, domain: DomainKind) -> list[Pattern]:
         rho_prod, rho_con = _split_at_edge(pat, *edge)
         return reduce_pattern(rho_prod, domain) + reduce_pattern(rho_con, domain)
 
-    # Root-preserving reduction for ConstantRange domains (Section 4.2.1):
-    # only cut a complete producer if the producer itself reduces to nothing.
     nmap = pat.node_map
     uses = pat.use_counts()
     for node in pat.nodes:
@@ -256,8 +234,7 @@ def reduce_pattern(pat: Pattern, domain: DomainKind) -> list[Pattern]:
             if not prod_refs.isdisjoint(outside_refs):
                 continue
             rho_prod, rho_con = _split_at_edge(pat, arg, node.id, idx)
-            if not reduce_pattern(rho_prod, DomainKind.KNOWN_BITS if False else domain):
-                # Producer reduces to nothing -> safe to replace pat with reduced(rho_con)
+            if not reduce_pattern(rho_prod, domain):
                 return reduce_pattern(rho_con, domain)
     return [pat]
 
@@ -265,10 +242,15 @@ def reduce_pattern(pat: Pattern, domain: DomainKind) -> list[Pattern]:
 def reduce_and_canonicalize_patterns(
     patterns_with_counts: dict[str, tuple[Pattern, int]],
     domain: DomainKind,
-) -> dict[str, tuple[Pattern, int]]:
-    """Reduce all mined patterns and merge frequencies by canonical key."""
+    alarm_raw_keys: set[str] | None = None,
+) -> tuple[dict[str, tuple[Pattern, int]], set[str]]:
+    """Reduce all mined patterns, merge frequencies by canonical key, and propagate alarm provenance."""
     reduced_map: dict[str, tuple[Pattern, int]] = {}
-    for _, (pat, count) in patterns_with_counts.items():
+    reduced_alarm_keys: set[str] = set()
+    alarm_set = alarm_raw_keys or set()
+
+    for raw_key, (pat, count) in patterns_with_counts.items():
+        from_alarm = raw_key in alarm_set
         for sub in reduce_pattern(pat, domain):
             canon = canonicalize_pattern(sub)
             key = canon.format_expr()
@@ -277,29 +259,28 @@ def reduce_and_canonicalize_patterns(
                 reduced_map[key] = (prev_pat, prev_cnt + count)
             else:
                 reduced_map[key] = (canon, count)
-    return reduced_map
+            if from_alarm:
+                reduced_alarm_keys.add(key)
+    return reduced_map, reduced_alarm_keys
 
 
-# ---------------------------------------------------------------------------
-# Automated finite-width completeness verification (mirrors Lean proofs /
-# counterexample search in Section 4.2)
-# ---------------------------------------------------------------------------
-
-def _all_domain_elements(domain: DomainKind, width: int) -> list:
+def _all_domain_elements(domain: DomainKind, width: int) -> list[DomainVal]:
     """Enumerate all non-bottom abstract elements at small bitwidth."""
     if domain is DomainKind.KNOWN_BITS:
-        out = []
-        # Each bit has 3 choices: 0, 1, ?
+        out_kb: list[DomainVal] = []
+
         def rec(bit: int, z: int, o: int) -> None:
             if bit == width:
-                out.append(KnownBits(width, z, o))
+                out_kb.append(KnownBits(width, z, o))
                 return
             b = 1 << bit
             rec(bit + 1, z | b, o)
             rec(bit + 1, z, o | b)
             rec(bit + 1, z, o)
+
         rec(0, 0, 0)
-        return out
+        return out_kb
+
     if domain is DomainKind.UCONST_RANGE:
         hi_max = bitmask(width)
         return [
@@ -307,7 +288,7 @@ def _all_domain_elements(domain: DomainKind, width: int) -> list:
             for lo in range(hi_max + 1)
             for hi in range(lo, hi_max + 1)
         ]
-    # SConstRange
+
     smin = -(1 << (width - 1))
     smax = (1 << (width - 1)) - 1
     return [
@@ -317,7 +298,7 @@ def _all_domain_elements(domain: DomainKind, width: int) -> list:
     ]
 
 
-def _alpha(domain: DomainKind, width: int, vals: set[int]):
+def _alpha(domain: DomainKind, width: int, vals: set[int]) -> DomainVal:
     if domain is DomainKind.KNOWN_BITS:
         return KnownBits.from_concrete_set(width, vals)
     if domain is DomainKind.UCONST_RANGE:
@@ -334,13 +315,12 @@ class CompletenessCheckResult:
     forward_counterexample: str | None
     backward_complete_args: frozenset[int]
     backward_counterexamples: dict[int, str]
+    concrete_evaluations: int
 
 
 def verify_op_completeness(op: Op, domain: DomainKind, width: int = 3) -> CompletenessCheckResult:
-    """Exhaustively check Definition 4.1 (forward & backward completeness) at bitwidth `width`.
-
-    Wait: at width=3, |C|=8, so all abstract elements and all 2^8-1 non-empty subsets
-    can be checked exhaustively in milliseconds!
+    """Exhaustively verify Definition 4.1 (forward & backward completeness) at bitwidth `width`
+    across ALL arities (unary, binary, ternary, ...) with zero shortcuts.
     """
     arg_tys = op_arg_types(op)
     out_ty = op_result_type(op)
@@ -351,118 +331,88 @@ def verify_op_completeness(op: Op, domain: DomainKind, width: int = 3) -> Comple
         _all_domain_elements(domain, 1 if ty is NodeType.BOOL else width)
         for ty in arg_tys
     ]
-    concs_per_arg = [
-        [e.concretize() for e in elems] for elems in elems_per_arg
-    ]
+    concs_per_arg = [[e.concretize() for e in elems] for elems in elems_per_arg]
+    eval_count = 0
 
-    # 1. Forward completeness: ∀ A_1..A_k, γ(α(op~(γ(A)))) == op~(γ(A))
+    # 1. Forward completeness: ∀ (A_0, ..., A_{k-1}), γ(α(op~(γ(A)))) == op~(γ(A))
     fwd_ok = True
     fwd_cex: str | None = None
+    arg_indices_product = itertools.product(*(range(len(elems)) for elems in elems_per_arg))
 
-    if arity == 1:
-        for e0, c0 in zip(elems_per_arg[0], concs_per_arg[0]):
-            img = {v for x in c0 if (v := eval_concrete_op(op, (x,), width)) is not None}
-            if img:
-                closed = set(_alpha(domain, out_w, img).concretize())
-                if closed != img:
-                    fwd_ok = False
-                    fwd_cex = f"A=({e0}) -> img={sorted(img)} != γ(α(img))={sorted(closed)}"
-                    break
-    elif arity == 2:
-        for e0, c0 in zip(elems_per_arg[0], concs_per_arg[0]):
-            if not fwd_ok:
+    for idx_tuple in arg_indices_product:
+        chosen_elems = tuple(elems_per_arg[i][idx_tuple[i]] for i in range(arity))
+        chosen_concs = [concs_per_arg[i][idx_tuple[i]] for i in range(arity)]
+        img: set[int] = set()
+        for c_args in itertools.product(*chosen_concs):
+            eval_count += 1
+            v = eval_concrete_op(op, c_args, width)
+            if v is not None:
+                img.add(v)
+        if img:
+            closed = set(_alpha(domain, out_w, img).concretize())
+            if closed != img:
+                fwd_ok = False
+                elem_str = ", ".join(str(e) for e in chosen_elems)
+                fwd_cex = f"A=({elem_str}) -> img={sorted(img)} != γ(α(img))={sorted(closed)}"
                 break
-            for e1, c1 in zip(elems_per_arg[1], concs_per_arg[1]):
-                img = {
-                    v
-                    for x in c0
-                    for y in c1
-                    if (v := eval_concrete_op(op, (x, y), width)) is not None
-                }
-                if img:
-                    closed = set(_alpha(domain, out_w, img).concretize())
-                    if closed != img:
-                        fwd_ok = False
-                        fwd_cex = f"A=({e0}, {e1}) -> img={sorted(img)} != γ(α(img))={sorted(closed)}"
-                        break
-    elif arity == 3:
-        # Select(c, t, f): check whether select({0,1}, {0}, {2}) is exact -> never for width>=2
-        for e0, c0 in zip(elems_per_arg[0], concs_per_arg[0]):
-            if not fwd_ok:
-                break
-            for e1, c1 in zip(elems_per_arg[1], concs_per_arg[1]):
-                if not fwd_ok:
-                    break
-                for e2, c2 in zip(elems_per_arg[2], concs_per_arg[2]):
-                    img = {
-                        v
-                        for x in c0
-                        for y in c1
-                        for z in c2
-                        if (v := eval_concrete_op(op, (x, y, z), width)) is not None
-                    }
-                    if img:
-                        closed = set(_alpha(domain, out_w, img).concretize())
-                        if closed != img:
-                            fwd_ok = False
-                            fwd_cex = f"A=({e0}, {e1}, {e2}) -> img={sorted(img)} != γ(α(img))"
-                            break
 
-    # 2. Backward completeness per argument i:
-    # ∀ concrete C ⊆ C_i (with γ(α(C)) != C), ∀ A_j (j!=i):
-    #   α(op~(.., γ(α(C)), ..)) == α(op~(.., C, ..))
+    # 2. Backward completeness per argument i (exhaustive over ALL non-empty subsets C_i
+    #    and ALL abstract elements A_j for every j != i, including arity == 3 Select!):
     bwd_ok_args: set[int] = set()
     bwd_cexs: dict[int, str] = {}
 
     for arg_idx in range(arity):
         arg_w = 1 if arg_tys[arg_idx] is NodeType.BOOL else width
         n_vals = 1 << arg_w
-        # Collect non-closed subsets C where γ(α(C)) ⊃ C (if none exist, e.g. i1, trivially complete!)
-        non_closed: list[tuple[list[int], list[int]]] = []
+
+        # Test ALL non-empty subsets (both closed and non-closed) directly via concrete eval
+        subsets_with_closure: list[tuple[list[int], list[int]]] = []
         for mask in range(1, 1 << n_vals):
             subset = [v for v in range(n_vals) if (mask >> v) & 1]
-            closed = _alpha(domain, arg_w, set(subset)).concretize()
-            if len(closed) > len(subset):
-                non_closed.append((subset, closed))
+            closed_list = _alpha(domain, arg_w, set(subset)).concretize()
+            subsets_with_closure.append((subset, closed_list))
 
-        if not non_closed:
-            bwd_ok_args.add(arg_idx)
-            continue
+        other_positions = [j for j in range(arity) if j != arg_idx]
+        other_idx_ranges = [range(len(elems_per_arg[j])) for j in other_positions]
 
         ok = True
         cex: str | None = None
-        if arity == 1:
-            for sub, closed in non_closed:
-                img_sub = {v for x in sub if (v := eval_concrete_op(op, (x,), width)) is not None}
-                img_cl = {v for x in closed if (v := eval_concrete_op(op, (x,), width)) is not None}
+        for sub, closed_list in subsets_with_closure:
+            if not ok:
+                break
+            for other_choice in itertools.product(*other_idx_ranges):
+                concs_sub: list[list[int]] = [[] for _ in range(arity)]
+                concs_cl: list[list[int]] = [[] for _ in range(arity)]
+                concs_sub[arg_idx] = sub
+                concs_cl[arg_idx] = closed_list
+                other_desc: list[str] = []
+                for pos_k, j in enumerate(other_positions):
+                    e_idx = other_choice[pos_k]
+                    concs_sub[j] = concs_per_arg[j][e_idx]
+                    concs_cl[j] = concs_per_arg[j][e_idx]
+                    other_desc.append(f"arg{j}={elems_per_arg[j][e_idx]}")
+
+                img_sub: set[int] = set()
+                for c_args in itertools.product(*concs_sub):
+                    eval_count += 1
+                    v = eval_concrete_op(op, c_args, width)
+                    if v is not None:
+                        img_sub.add(v)
+
+                img_cl: set[int] = set()
+                for c_args in itertools.product(*concs_cl):
+                    eval_count += 1
+                    v = eval_concrete_op(op, c_args, width)
+                    if v is not None:
+                        img_cl.add(v)
+
                 a_sub = _alpha(domain, out_w, img_sub)
                 a_cl = _alpha(domain, out_w, img_cl)
                 if a_sub != a_cl:
                     ok = False
-                    cex = f"C={sub}, γ(α(C))={closed}: α(op(C))={a_sub} != α(op(γ(α(C))))={a_cl}"
+                    others_s = ", ".join(other_desc)
+                    cex = f"arg{arg_idx} C={sub}, γ(α(C))={closed_list} ({others_s}): {a_sub} != {a_cl}"
                     break
-        elif arity == 2:
-            other_idx = 1 - arg_idx
-            for sub, closed in non_closed:
-                if not ok:
-                    break
-                for eo, co in zip(elems_per_arg[other_idx], concs_per_arg[other_idx]):
-                    if arg_idx == 0:
-                        img_sub = {v for x in sub for y in co if (v := eval_concrete_op(op, (x, y), width)) is not None}
-                        img_cl = {v for x in closed for y in co if (v := eval_concrete_op(op, (x, y), width)) is not None}
-                    else:
-                        img_sub = {v for x in co for y in sub if (v := eval_concrete_op(op, (x, y), width)) is not None}
-                        img_cl = {v for x in co for y in closed if (v := eval_concrete_op(op, (x, y), width)) is not None}
-                    a_sub = _alpha(domain, out_w, img_sub)
-                    a_cl = _alpha(domain, out_w, img_cl)
-                    if a_sub != a_cl:
-                        ok = False
-                        cex = f"arg{arg_idx} C={sub}, other={eo}: {a_sub} != {a_cl}"
-                        break
-        elif arity == 3:
-            # Select(c, t, f): for t or f, α(select(C_cond, C_t, C_f)) = α(C_t) ⊔ α(C_f) when cond={0,1},
-            # and α(C_t) or α(C_f) when cond is singleton — always depends only on α(C)!
-            ok = True
 
         if ok:
             bwd_ok_args.add(arg_idx)
@@ -477,18 +427,30 @@ def verify_op_completeness(op: Op, domain: DomainKind, width: int = 3) -> Comple
         forward_counterexample=fwd_cex,
         backward_complete_args=frozenset(bwd_ok_args),
         backward_counterexamples=bwd_cexs,
+        concrete_evaluations=eval_count,
     )
 
 
-def verify_completeness_table(width: int = 3) -> list[str]:
-    """Verify every claimed completeness entry in COMPLETENESS_TABLE at bitwidth `width`.
+@dataclass(frozen=True)
+class CompletenessSuiteSummary:
+    width: int
+    entries_checked: int
+    total_concrete_evaluations: int
+    exhaustive_enumerated: bool
+    errors: tuple[str, ...]
 
-    Returns a list of error strings (empty iff every claimed entry passes).
-    """
+
+def verify_completeness_table_detailed(width: int = 3) -> CompletenessSuiteSummary:
+    """Exhaustively verify every claimed completeness entry in COMPLETENESS_TABLE."""
     errors: list[str] = []
+    entries_checked = 0
+    total_evals = 0
+
     for domain, ops in COMPLETENESS_TABLE.items():
         for op, claimed in ops.items():
+            entries_checked += 1
             res = verify_op_completeness(op, domain, width=width)
+            total_evals += res.concrete_evaluations
             if claimed.forward and not res.forward_complete:
                 errors.append(
                     f"UNSOUND forward completeness claim for {op.value} in {domain.display_name}: "
@@ -500,4 +462,16 @@ def verify_completeness_table(width: int = 3) -> list[str]:
                         f"UNSOUND backward completeness claim for {op.value}[arg {idx}] in "
                         f"{domain.display_name}: {res.backward_counterexamples.get(idx)}"
                     )
-    return errors
+
+    return CompletenessSuiteSummary(
+        width=width,
+        entries_checked=entries_checked,
+        total_concrete_evaluations=total_evals,
+        exhaustive_enumerated=True,
+        errors=tuple(errors),
+    )
+
+
+def verify_completeness_table(width: int = 3) -> list[str]:
+    """Verify every claimed completeness entry in COMPLETENESS_TABLE at bitwidth `width`."""
+    return list(verify_completeness_table_detailed(width=width).errors)

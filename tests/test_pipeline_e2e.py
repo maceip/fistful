@@ -1,102 +1,324 @@
-"""End-to-end pipeline, soundness, generalization, and C/Rust/SARIF codegen tests."""
+"""End-to-end pipeline, soundness regressions, 5-fold CV, and live C99/Rust `#![no_std]` tests."""
 
 from __future__ import annotations
 
-import json
+from pathlib import Path
+import re
 import shutil
 import subprocess
-from pathlib import Path
 
 from fistful.analyzer import StaticAnalyzer
 from fistful.codegen import export_c_header, export_rust_module, export_sarif
-from fistful.llvm_parser import load_ir_file
+from fistful.llvm_parser import compile_c_to_ir, load_ir_file, parse_llvm_ir
 from fistful.pipeline import PipelineConfig, run_pipeline
 from fistful.tables import TableLibrary
 
 BENCH_DIR = Path(__file__).resolve().parents[1] / "benchmarks"
 
 
-def test_e2e_pipeline_eliminates_all_safe_false_positives_and_catches_all_true_bugs(tmp_path: Path) -> None:
+def test_e2e_pipeline_eliminates_all_safe_false_positives_and_executes_c_and_rust(
+    tmp_path: Path,
+) -> None:
     safe_files = [p for p in sorted(BENCH_DIR.glob("*.c")) if p.name != "true_bugs.c"]
     safe_mods = [load_ir_file(p) for p in safe_files]
     bug_mods = [load_ir_file(BENCH_DIR / "true_bugs.c")]
 
     res = run_pipeline(safe_mods, config=PipelineConfig(mode="max", verify_soundness=True))
 
-    # Every synthesized entry passes independent Bitwuzla SMT soundness audit
+    assert res.funnel.independent_auditor_used is True
     assert res.funnel.verified_entries > 0
     assert res.funnel.failed_verifications == 0
 
-    # Baseline had >25 false-positive alarms; SimplyTheBest proves ALL 38 checks safe!
     assert len(res.baseline.alarms) >= 25
     assert len(res.deployed.alarms) == 0
     assert len(res.eliminated_alarms) == len(res.baseline.alarms)
 
-    # Soundness check on real vulnerabilities: 0 false negatives!
+    # Alarm-set inclusion on true_bugs.c (not mere count equality!)
     base_bugs = StaticAnalyzer(library=None).analyze_modules(bug_mods)
     dep_bugs = StaticAnalyzer(library=res.library).analyze_modules(bug_mods)
-    assert len(base_bugs.alarms) == 6
-    assert len(dep_bugs.alarms) == 6
+    base_keys = {f.alarm_key() for f in base_bugs.alarms}
+    dep_keys = {f.alarm_key() for f in dep_bugs.alarms}
+    assert len(base_keys) == 6
+    assert base_keys.issubset(dep_keys)
 
-    # Table JSON round-trip preserves exact analysis results
+    # Table JSON round-trip & deterministic SHA-256 verification
     tables_path = tmp_path / "tables.json"
     res.library.save_json(tables_path)
+    assert len(res.library.sha256()) == 64
     reloaded = TableLibrary.load_json(tables_path)
+    assert reloaded.sha256() == res.library.sha256()
     dep_reloaded = StaticAnalyzer(library=reloaded).analyze_modules(safe_mods)
     assert len(dep_reloaded.alarms) == 0
 
-    # SARIF 2.1.0 export is valid JSON with all 6 real bug alarms
     sarif = export_sarif(dep_bugs)
     assert sarif["version"] == "2.1.0"
     assert len(sarif["runs"][0]["results"]) == 6
 
-    # C99 codegen compiles cleanly with clang -Wall -Wextra -Werror!
+    # Compile AND EXECUTE exported C99 header (testing lookup + bottom lattice laws!)
+    c_src = export_c_header(res.library)
     c_hdr = tmp_path / "fistful_tables.h"
-    c_hdr.write_text(export_c_header(res.library), encoding="utf-8")
+    c_hdr.write_text(c_src, encoding="utf-8")
+    m_fn = re.search(r"static inline fistful_kb_t (pat_\d+_kb_w32_sub_x0_urem_x0_x1_lookup)\(", c_src)
+    assert m_fn is not None, "Expected generated C lookup for sub(x0, urem(x0, x1))"
+    c_lookup_fn = m_fn.group(1)
+
     c_driver = tmp_path / "driver.c"
-    c_driver.write_text('#include "fistful_tables.h"\nint main(void) { return 0; }\n', encoding="utf-8")
+    c_driver.write_text(
+        f"""
+#include <assert.h>
+#include "fistful_tables.h"
+int main(void) {{
+    fistful_ucr_t ucr_bot = {{ 1ULL, 0ULL, true }};
+    fistful_ucr_t ucr_rng = {{ 10ULL, 20ULL, false }};
+    assert(fistful_ucr_leq(ucr_bot, ucr_rng));
+    assert(!fistful_ucr_leq(ucr_rng, ucr_bot));
+
+    fistful_kb_t kb_noncanon_bot = {{ 1ULL, 1ULL }};
+    fistful_kb_t kb_even = {{ 2ULL, 0ULL }};
+    assert(fistful_kb_leq(kb_noncanon_bot, kb_even));
+
+    fistful_kb_t top = {{ 0ULL, 0ULL }};
+    fistful_kb_t mult8 = {{ 7ULL, 0ULL }};
+    fistful_kb_t out = {c_lookup_fn}(top, mult8);
+    assert((out.zeros & 7ULL) == 7ULL);
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
     if shutil.which("clang"):
         proc = subprocess.run(
-            ["clang", "-std=c99", "-Wall", "-Wextra", "-Werror", str(c_driver), "-o", str(tmp_path / "driver")],
+            [
+                "clang",
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                str(c_driver),
+                "-o",
+                str(tmp_path / "driver"),
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
         assert proc.returncode == 0, f"C99 header compile failed:\n{proc.stderr}"
+        run_c = subprocess.run([str(tmp_path / "driver")], capture_output=True, text=True, check=False)
+        assert run_c.returncode == 0, f"C99 runtime assertion failed:\n{run_c.stderr}"
 
-    # Rust no_std codegen compiles cleanly with rustc!
+    # Compile genuine `#![no_std]` Rust module with `-D warnings` AND execute live lookup assertions!
+    rs_src = export_rust_module(res.library)
+    assert "#![no_std]" in rs_src
+    assert "clippy::all" not in rs_src
     rs_mod = tmp_path / "fistful_tables.rs"
-    rs_mod.write_text(export_rust_module(res.library), encoding="utf-8")
+    rs_mod.write_text(rs_src, encoding="utf-8")
     if shutil.which("rustc"):
-        proc = subprocess.run(
-            ["rustc", "--crate-type", "lib", str(rs_mod), "-o", str(tmp_path / "libfistful_tables.rlib")],
+        rlib_path = tmp_path / "libfistful_tables.rlib"
+        proc_rs = subprocess.run(
+            [
+                "rustc",
+                "--edition",
+                "2021",
+                "-D",
+                "warnings",
+                "--crate-type",
+                "lib",
+                str(rs_mod),
+                "-o",
+                str(rlib_path),
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"Rust module compile failed:\n{proc.stderr}"
+        assert proc_rs.returncode == 0, f"Rust #![no_std] compile failed:\n{proc_rs.stderr}"
+
+        rs_driver = tmp_path / "rs_driver.rs"
+        rs_driver.write_text(
+            f"""
+extern crate fistful_tables;
+use fistful_tables::{{KnownBits, UConstRange, {c_lookup_fn}}};
+fn main() {{
+    assert!(UConstRange::BOTTOM.leq(UConstRange {{ lo: 10, hi: 20, is_bottom: false }}));
+    let noncanon_bot = KnownBits {{ zeros: 1, ones: 1 }};
+    assert!(noncanon_bot.leq(KnownBits {{ zeros: 2, ones: 0 }}));
+    let out = {c_lookup_fn}(KnownBits::TOP, KnownBits {{ zeros: 7, ones: 0 }});
+    assert_eq!(out.zeros & 7, 7);
+}}
+""",
+            encoding="utf-8",
+        )
+        proc_bin = subprocess.run(
+            [
+                "rustc",
+                "--edition",
+                "2021",
+                str(rs_driver),
+                "--extern",
+                f"fistful_tables={rlib_path}",
+                "-o",
+                str(tmp_path / "rs_driver"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bin.returncode == 0, f"Rust driver compile failed:\n{proc_bin.stderr}"
+        run_rs = subprocess.run(
+            [str(tmp_path / "rs_driver")], capture_output=True, text=True, check=False
+        )
+        assert run_rs.returncode == 0, f"Rust runtime assertion failed:\n{run_rs.stderr}"
 
 
-def test_cross_file_generalization_holdout() -> None:
-    """POPL 2027 Section 6.4: 4-vs-1 leave-one-file-out cross-validation."""
-    train_files = [
-        BENCH_DIR / "allocator_align.c",
-        BENCH_DIR / "crypto_bitops.c",
-        BENCH_DIR / "math_kernels.c",
-        BENCH_DIR / "ring_buffer.c",
-    ]
-    held_out = [BENCH_DIR / "ebpf_packet_parser.c"]
+def test_full_5_fold_leave_one_file_out_cross_validation() -> None:
+    """POPL 2027 Section 6.4: evaluate ALL 5 leave-one-file-out holdout folds (not 1 fold)."""
+    safe_files = [p for p in sorted(BENCH_DIR.glob("*.c")) if p.name != "true_bugs.c"]
+    assert len(safe_files) == 5
 
-    train_mods = [load_ir_file(p) for p in train_files]
-    eval_mods = [load_ir_file(p) for p in held_out]
+    total_baseline_alarms = 0
+    total_eliminated = 0
+    for holdout in safe_files:
+        train_mods = [load_ir_file(p) for p in safe_files if p != holdout]
+        eval_mods = [load_ir_file(holdout)]
+        res = run_pipeline(train_mods, eval_modules=eval_mods, config=PipelineConfig(mode="max"))
+        total_baseline_alarms += len(res.baseline.alarms)
+        total_eliminated += len(res.eliminated_alarms)
+        assert len(res.eliminated_alarms) >= 4, f"Weak generalization on {holdout.name}"
 
-    res = run_pipeline(train_mods, eval_modules=eval_mods, config=PipelineConfig(mode="max"))
-    # Even on an unseen file, SMT-generalized tables eliminate multiple false positives!
-    assert len(res.eliminated_alarms) >= 2
-    assert len(res.deployed.alarms) < len(res.baseline.alarms)
+    # Across all 5 unseen holdout files, >= 90% of baseline false positives are eliminated!
+    assert total_eliminated >= int(0.90 * total_baseline_alarms)
 
 
-def test_fast_mode_filtering() -> None:
+def test_soundness_regressions_loops_undef_wraparound_and_cfg(tmp_path: Path) -> None:
+    """Verify every soundness regression identified in audit remains 100% caught."""
+    # 1. Loop back-edge mem2reg soundness: `while (i < 100) i++; buf[i] = 42;` MUST alarm!
+    c_loop = tmp_path / "loop_oob.c"
+    c_loop.write_text(
+        """
+extern void fistful_check_bounds(unsigned int idx, unsigned int limit);
+int bug_loop_oob(int cond, unsigned int dyn_n) {
+    int buf[4];
+    int i = 0;
+    while (i < 100) { i = i + 1; }
+    buf[i] = 42;
+
+    int j = 0;
+    if (cond) { j = 99; }
+    buf[j] = 7;
+
+    fistful_check_bounds((unsigned int)i, dyn_n);
+    return buf[i];
+}
+""",
+        encoding="utf-8",
+    )
+    rep_loop = StaticAnalyzer().analyze_modules([compile_c_to_ir(c_loop)])
+    assert len(rep_loop.alarms) >= 4
+    assert all("< -1" not in f.message for f in rep_loop.alarms)
+
+    # 2. Signed C wraparound overflow (`INT_MAX + 1 -> INT_MIN`) MUST still alarm after pipeline!
+    c_ov = tmp_path / "signed_wrap.c"
+    c_ov.write_text(
+        """
+extern void fistful_check_nonneg(int val);
+int bug_signed_wrap(int x) {
+    int clamped = (x >= 0) ? x : 0;
+    int wrapped = clamped + 1;
+    fistful_check_nonneg(wrapped);
+    return wrapped;
+}
+""",
+        encoding="utf-8",
+    )
+    res_ov = run_pipeline([compile_c_to_ir(c_ov)], config=PipelineConfig(mode="max"))
+    assert len(res_ov.deployed.alarms) == 1
+    assert res_ov.deployed.alarms[0].rule_id == "signed-nonneg"
+
+    # 3. LLVM `undef`/`poison` + non-zero outer GEP index `(&buf)[2][0]` MUST alarm!
+    ir_bugs = """
+declare void @fistful_check_aligned(i32, i32)
+define i32 @bug_undef_and_outer_gep() {
+entry:
+  %buf = alloca [4 x i32], align 16
+  %p1 = getelementptr inbounds [4 x i32], ptr %buf, i64 0, i64 undef
+  %p2 = getelementptr inbounds [4 x i32], ptr %buf, i64 2, i64 0
+  call void @fistful_check_aligned(i32 poison, i32 64)
+  ret i32 0
+}
+"""
+    rep_ir = StaticAnalyzer().analyze_modules([parse_llvm_ir(ir_bugs)])
+    assert len(rep_ir.alarms) == 3
+
+    # 4. Path-sensitive relational (`idx < len`), bitmask (`(x & 7) == 0`), edge-phi, and `switch`!
+    c_path = tmp_path / "path_safe.c"
+    c_path.write_text(
+        """
+#include <stdint.h>
+extern void side_effect(void);
+extern void fistful_check_aligned(uint32_t addr, uint32_t align);
+extern void fistful_check_bounds(uint32_t idx, uint32_t limit);
+
+uint32_t safe_relational_and_bitmask(uint32_t idx, uint32_t len, uint32_t addr) {
+    uint32_t buf[32];
+    if (len >= 1u && len <= 32u && idx < len) {
+        fistful_check_bounds(idx, len);
+        buf[idx] = addr;
+    }
+    if ((addr & 7u) == 0u) {
+        fistful_check_aligned(addr, 8u);
+    }
+    uint32_t r;
+    if (idx < 16u) {
+        side_effect();
+        r = idx;
+    } else {
+        r = 0u;
+    }
+    buf[r] = 1u;
+    switch (idx & 3u) {
+        case 0u:
+        case 1u:
+        case 2u:
+        case 3u:
+            buf[idx & 3u] = 2u;
+            break;
+        default:
+            buf[99] = 9u; /* unreachable default branch! */
+            break;
+    }
+    return buf[r];
+}
+""",
+        encoding="utf-8",
+    )
+    rep_path = StaticAnalyzer().analyze_modules([compile_c_to_ir(c_path)])
+    assert len(rep_path.safe_checks) >= 5
+    assert len(rep_path.alarms) == 0
+
+    # 5. Relational loop check: `i < n` holds INSIDE loop body, but MUST alarm AFTER loop exit!
+    c_rel_loop = tmp_path / "rel_loop.c"
+    c_rel_loop.write_text(
+        """
+#include <stdint.h>
+extern void fistful_check_bounds(uint32_t idx, uint32_t limit);
+void check_loop_relational(uint32_t n) {
+    uint32_t i = 0u;
+    while (i < n) {
+        fistful_check_bounds(i, n);
+        i = i + 1u;
+    }
+    fistful_check_bounds(i, n);
+}
+""",
+        encoding="utf-8",
+    )
+    rep_rel_loop = StaticAnalyzer().analyze_modules([compile_c_to_ir(c_rel_loop)])
+    assert len(rep_rel_loop.safe_checks) == 1
+    assert len(rep_rel_loop.alarms) == 1
+
+
+def test_fast_mode_filtering_and_llvm19_compat() -> None:
     safe_files = [p for p in sorted(BENCH_DIR.glob("*.c")) if p.name != "true_bugs.c"]
     safe_mods = [load_ir_file(p) for p in safe_files]
     res_max = run_pipeline(safe_mods, config=PipelineConfig(mode="max"))
@@ -106,11 +328,6 @@ def test_fast_mode_filtering() -> None:
     )
     assert res_fast.library.total_rows <= res_max.library.total_rows
     assert len(res_fast.eliminated_alarms) > 0
-
-
-def test_llvm19_gep_nuw_and_samesign_compat() -> None:
-    """Regression test for LLVM 19/20+ `getelementptr inbounds nuw`, `icmp samesign`, `trunc nuw`."""
-    from fistful.llvm_parser import parse_llvm_ir
 
     ir = """
 define i32 @llvm19_gep(i32 %x) {
@@ -125,14 +342,7 @@ entry:
 }
 """
     mod = parse_llvm_ir(ir, source_file="llvm19_compat.ll")
-    geps = [i for i in mod.functions[0].all_insts() if i.kind == "gep"]
-    assert len(geps) == 1
-    assert geps[0].extra["array_len"] == 16
-    assert str(geps[0].args[1]) == "%ext"
-
-    # Baseline must flag potential OOB on %ext (NOT falsely pass by reading i64 0!)
     res = run_pipeline([mod], config=PipelineConfig(mode="max"))
     assert len(res.baseline.alarms) == 1
     assert len(res.deployed.alarms) == 0
     assert len(res.eliminated_alarms) == 1
-

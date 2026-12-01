@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from fistful.completeness import reduce_pattern, verify_completeness_table
+from fistful.completeness import (
+    reduce_and_canonicalize_patterns,
+    reduce_pattern,
+    verify_completeness_table_detailed,
+    verify_op_completeness,
+)
 from fistful.domains import DomainKind
-from fistful.ir import NodeType, Op, PatternBuilder, canonicalize_pattern, match_pattern
+from fistful.ir import Op, PatternBuilder, canonicalize_pattern, match_pattern
 
 
 def test_paper_example1_cut_complete_producer() -> None:
-    """POPL 2027 Section 4.2.1 Example 1 (p. 16):
-      a = u & v
-      b = w ^ a
-      c = x - y
-      o = b + c
-    Should cut away the complete producer `b` and reduce to `o' = z + (x' - y')`.
-    """
+    """POPL 2027 Section 4.2.1 Example 1 (p. 16)."""
     pb = PatternBuilder()
     u, v, w, x, y = [pb.var(n) for n in ("u", "v", "w", "x", "y")]
     a = pb.op(Op.AND, u, v, name="a")
@@ -29,14 +28,17 @@ def test_paper_example1_cut_complete_producer() -> None:
     assert canon.num_instructions == 2
     assert canon.format_expr() == "add(x0, sub(x1, x2))"
 
+    # Alarm provenance propagates from raw key to reduced key
+    raw_key = pat.canonical_key()
+    red_map, red_alarms = reduce_and_canonicalize_patterns(
+        {raw_key: (pat, 3)}, DomainKind.KNOWN_BITS, alarm_raw_keys={raw_key}
+    )
+    assert "add(x0, sub(x1, x2))" in red_map
+    assert "add(x0, sub(x1, x2))" in red_alarms
+
 
 def test_paper_example2_discard_backward_complete_root() -> None:
-    """POPL 2027 Section 4.2.1 Example 2 (pp. 16-17):
-      a = x / y; b = a - z
-      c = u * v; d = c + w
-      o = b ^ d
-    Root XOR is backward complete in KnownBits -> splits into two 2-inst patterns.
-    """
+    """POPL 2027 Section 4.2.1 Example 2 (pp. 16-17)."""
     pb = PatternBuilder()
     x, y, z, u, v, w = [pb.var(n) for n in ("x", "y", "z", "u", "v", "w")]
     a = pb.op(Op.UDIV, x, y, name="a")
@@ -52,11 +54,7 @@ def test_paper_example2_discard_backward_complete_root() -> None:
 
 
 def test_paper_example3_ssa_reuse_blocks_cut() -> None:
-    """POPL 2027 Section 4.2.1 Example 3 (p. 17):
-      a = x & y
-      o = a ^ x
-    `&` is forward complete, but `x` is shared across `a` and `o` -> MUST NOT cut!
-    """
+    """POPL 2027 Section 4.2.1 Example 3 (p. 17)."""
     pb = PatternBuilder()
     x = pb.var("x")
     y = pb.var("y")
@@ -71,7 +69,6 @@ def test_paper_example3_ssa_reuse_blocks_cut() -> None:
 
 
 def test_compositionally_complete_pattern_reduces_to_empty() -> None:
-    """POPL 2027 Fig. 1: `x & y & z` is compositionally complete in KnownBits -> empty!"""
     pb = PatternBuilder()
     x, y, z = pb.var("x"), pb.var("y"), pb.var("z")
     t = pb.op(Op.AND, x, y)
@@ -81,24 +78,66 @@ def test_compositionally_complete_pattern_reduces_to_empty() -> None:
     assert reduce_pattern(pat, DomainKind.KNOWN_BITS) == []
 
 
-def test_canonicalization_commutativity_icmp_alpha() -> None:
-    # Build select(icmp_ugt(b, a), c, d) vs select(icmp_ult(a, b), c, d)
+def test_canonicalization_commutativity_symmetric_ties_and_icmp() -> None:
+    # 1. ICmp flip + alpha-renaming
     pb1 = PatternBuilder()
     a1, b1, c1, d1 = pb1.var("p"), pb1.var("q"), pb1.var("r"), pb1.var("s")
-    cmp1 = pb1.op(Op.ICMP_UGT, b1, a1)
-    sel1 = pb1.op(Op.SELECT, cmp1, c1, d1)
-    p1 = canonicalize_pattern(pb1.build(sel1))
+    p1 = canonicalize_pattern(pb1.build(pb1.op(Op.SELECT, pb1.op(Op.ICMP_UGT, b1, a1), c1, d1)))
 
     pb2 = PatternBuilder()
     a2, b2, c2, d2 = pb2.var("x"), pb2.var("y"), pb2.var("z"), pb2.var("w")
-    cmp2 = pb2.op(Op.ICMP_ULT, a2, b2)
-    sel2 = pb2.op(Op.SELECT, cmp2, c2, d2)
-    p2 = canonicalize_pattern(pb2.build(sel2))
-
+    p2 = canonicalize_pattern(pb2.build(pb2.op(Op.SELECT, pb2.op(Op.ICMP_ULT, a2, b2), c2, d2)))
     assert p1.format_expr() == p2.format_expr()
     assert match_pattern(p1, p2) is not None
 
+    # 2. Symmetric subtree tie with asymmetric shared variable:
+    #    add(sub(a, b), sub(c, a)) == add(sub(c, a), sub(a, b))
+    pb3 = PatternBuilder()
+    va, vb, vc = pb3.var("a"), pb3.var("b"), pb3.var("c")
+    sym1 = pb3.build(pb3.op(Op.ADD, pb3.op(Op.SUB, va, vb), pb3.op(Op.SUB, vc, va)))
 
-def test_completeness_table_verified_at_width_3() -> None:
-    errors = verify_completeness_table(width=3)
-    assert errors == []
+    pb4 = PatternBuilder()
+    wa, wb, wc = pb4.var("a"), pb4.var("b"), pb4.var("c")
+    sym2 = pb4.build(pb4.op(Op.ADD, pb4.op(Op.SUB, wc, wa), pb4.op(Op.SUB, wa, wb)))
+    assert sym1.canonical_key() == sym2.canonical_key()
+
+    # 3. Fully symmetric variable-swapped tie:
+    #    add(sub(a, b), sub(b, a)) == add(sub(b, a), sub(a, b))
+    pb5 = PatternBuilder()
+    p_ab_ba = pb5.build(
+        pb5.op(
+            Op.ADD,
+            pb5.op(Op.SUB, pb5.var("a"), pb5.var("b")),
+            pb5.op(Op.SUB, pb5.var("b"), pb5.var("a")),
+        )
+    )
+    pb6 = PatternBuilder()
+    p_ba_ab = pb6.build(
+        pb6.op(
+            Op.ADD,
+            pb6.op(Op.SUB, pb6.var("b"), pb6.var("a")),
+            pb6.op(Op.SUB, pb6.var("a"), pb6.var("b")),
+        )
+    )
+    assert p_ab_ba.canonical_key() == p_ba_ab.canonical_key()
+
+
+def test_completeness_table_exhaustively_enumerated_including_ternary_select() -> None:
+    summary = verify_completeness_table_detailed(width=3)
+    assert summary.errors == ()
+    assert summary.exhaustive_enumerated is True
+    assert summary.entries_checked == 32
+    assert summary.total_concrete_evaluations >= 100_000
+
+    # Verify ternary Op.SELECT actually performs tens of thousands of concrete evaluations
+    sel_check = verify_op_completeness(Op.SELECT, DomainKind.UCONST_RANGE, width=3)
+    assert not sel_check.forward_complete
+    assert sel_check.forward_counterexample is not None
+    assert sel_check.backward_complete_args == frozenset({0, 1, 2})
+    assert sel_check.concrete_evaluations > 50_000
+
+    # Verify poison-producing ADD_NUW is forward-complete in UCR but NOT backward-complete
+    add_nuw_check = verify_op_completeness(Op.ADD_NUW, DomainKind.UCONST_RANGE, width=3)
+    assert add_nuw_check.forward_complete
+    assert add_nuw_check.backward_complete_args == frozenset()
+    assert 0 in add_nuw_check.backward_counterexamples

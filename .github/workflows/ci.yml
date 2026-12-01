@@ -7,7 +7,7 @@ on:
 
 jobs:
   static-analysis-synthesis:
-    name: Fistful Static Analysis & Bitwuzla SMT Verification
+    name: Fistful Lint, Strict Types, SMT Audit & E2E Suite
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,14 +16,19 @@ jobs:
           python-version: "3.12"
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang
-      - name: Install fistful
+      - name: Install fistful and dev tools (ruff, mypy, pytest)
         run: pip install -e ".[dev]"
-      - name: Run Python test & soundness fuzz suite
+      - name: Lint Python codebase (ruff)
+        run: ruff check src/ tests/
+      - name: Typecheck Python codebase (mypy --strict)
+        run: mypy src/ tests/
+      - name: Run Python test, soundness fuzz, 5-fold CV & C/Rust execution suite
         run: pytest
-      - name: Run SimplyTheBest demo & export evidence bundle
+      - name: Run SimplyTheBest demo, exhaustive completeness check & live SMT audit
         run: |
           fistful demo --out out/
           fistful verify-completeness --width 3 --json out/completeness.json
+          fistful audit-tables --tables out/tables.json --json out/live_audit.json
       - name: Upload static analysis evidence bundle
         uses: actions/upload-artifact@v4
         with:
@@ -31,11 +36,16 @@ jobs:
           path: out/
 
   gdp-ts-proof-gate:
-    name: "@gdp-ts/core Proof-Carrying CI Gate"
+    name: "@gdp-ts/core Proof-Carrying CI Gate (Live Bitwuzla + SHA-256)"
     needs: static-analysis-synthesis
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install fistful + Bitwuzla for live SMT prover re-audit
+        run: pip install -e .
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -55,7 +65,7 @@ jobs:
       - name: Lint proof boundaries (@gdp-ts/core/lint/eslint strict mode)
         working-directory: proof-gate
         run: npm run lint
-      - name: Run proof-gate negative evidence unit tests
+      - name: Run proof-gate adversarial & live Bitwuzla unit tests
         working-directory: proof-gate
         run: npm test
       - name: Mint @gdp-ts/core release certificate from CI evidence

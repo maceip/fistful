@@ -2,7 +2,9 @@
 
 Implements per-instruction abstract transformers for KnownBits, UConstRange,
 and SConstRange (analogous to LLVM's per-instruction ComputeKnownBits /
-ConstantRange rules in Figure 2, without hand-coded multi-instruction idioms).
+ConstantRange rules in Figure 2, without hand-coded multi-instruction idioms),
+plus `eval_sequential_base` so synthesis and pruning evaluate against the exact
+baseline transformer deployed at runtime.
 """
 
 from __future__ import annotations
@@ -14,32 +16,16 @@ from .domains import (
     SConstRange,
     UConstRange,
     bitmask,
-    domain_bottom,
-    domain_top,
     signed_max,
     signed_min,
-    to_signed,
     to_unsigned,
 )
-from .ir import NodeType, Op, eval_concrete_op, op_result_type
+from .ir import NodeType, Op, Pattern, eval_concrete_op, op_result_type
 
 
 def _kb_add_carry(a: KnownBits, b: KnownBits, carry_in: int) -> KnownBits:
-    """LLVM's classic sound KnownBits carry-propagating adder (a + b + carry_in)."""
+    """Sound KnownBits carry-propagating adder (a + b + carry_in)."""
     w = a.width
-    m = bitmask(w)
-    a_min = a.ones
-    a_max = (~a.zeros) & m
-    b_min = b.ones
-    b_max = (~b.zeros) & m
-    min_sum = (a_min + b_min + carry_in) & m
-    max_sum = (a_max + b_max + carry_in) & m
-    # Carries that could differ between min and max sums
-    possible_carry = min_sum ^ max_sum
-    known_carry_xor = a.ones ^ b.ones
-    unknown = (~(a.zeros | a.ones) | ~(b.zeros | b.ones) | possible_carry) & m
-    # Bits that cannot be affected by uncertain inputs or carries:
-    # Actually use exact bit-by-bit sound carry interval propagation (provably sound):
     c_min = carry_in
     c_max = carry_in
     zeros = 0
@@ -56,15 +42,14 @@ def _kb_add_carry(a: KnownBits, b: KnownBits, carry_in: int) -> KnownBits:
                 ones |= 1 << i
             else:
                 zeros |= 1 << i
-        elif (s_max - s_min) == 2 and (s_min & 1) == (s_max & 1):
-            # Only possible if all values have same parity (actually s_min..s_max is contiguous,
-            # so parity varies whenever s_max > s_min).
-            pass
         c_min = s_min >> 1
         c_max = s_max >> 1
-    _ = known_carry_xor
-    _ = unknown
     return KnownBits(w, zeros, ones)
+
+
+def _trunc_sdiv(sa: int, sb: int) -> int:
+    q = int(abs(sa) // abs(sb))
+    return -q if ((sa < 0) ^ (sb < 0)) else q
 
 
 def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
@@ -72,9 +57,9 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
     if any(a.is_bottom for a in args):
         return KnownBits.bottom(out_w)
 
-    # Constant folding fast-path
-    if all(a.is_constant for a in args):
-        c_args = tuple(int(a.constant_value) for a in args)  # type: ignore[arg-type]
+    const_vals = [a.constant_value for a in args]
+    if all(v is not None for v in const_vals):
+        c_args = tuple(v for v in const_vals if v is not None)
         res = eval_concrete_op(op, c_args, width)
         if res is None:
             return KnownBits.bottom(out_w)
@@ -125,7 +110,6 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
         a, b = args
         if b.is_zero:
             return KnownBits.bottom(width)
-        # Upper bound on quotient: a_max // max(1, b_min)
         a_max = (~a.zeros) & m
         b_min = max(1, b.ones)
         q_max = a_max // b_min
@@ -133,41 +117,51 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
         zeros = m ^ ((1 << (width - lz)) - 1) if lz > 0 else 0
         return KnownBits(width, zeros, 0)
 
+    if op in (Op.SDIV, Op.SDIV_EXACT):
+        a, b = args
+        if b.is_zero:
+            return KnownBits.bottom(width)
+        if a.is_non_negative and b.is_non_negative:
+            a_max = (~a.zeros) & m
+            b_min = max(1, b.ones)
+            q_max = a_max // b_min
+            lz = width - q_max.bit_length() if q_max > 0 else width
+            zeros = m ^ ((1 << (width - lz)) - 1) if lz > 0 else 0
+            return KnownBits(width, zeros | (1 << (width - 1)), 0)
+        return KnownBits.top(width)
+
     if op is Op.UREM:
         a, b = args
         if b.is_zero:
             return KnownBits.bottom(width)
-        # Result < b_max and <= a_max; also preserves common trailing zeros of a and b
         a_max = (~a.zeros) & m
         b_max = (~b.zeros) & m
         r_max = min(a_max, max(0, b_max - 1))
         lz = width - r_max.bit_length() if r_max > 0 else width
         hi_zeros = m ^ ((1 << (width - lz)) - 1) if lz > 0 else 0
-        tz = min(a.count_trailing_zeros(), b.count_trailing_zeros())
-        lo_zeros = (1 << tz) - 1 if tz > 0 else 0
-        return KnownBits(width, hi_zeros | lo_zeros, 0)
+        b_tz = b.count_trailing_zeros()
+        low_preserve = (1 << b_tz) - 1 if b_tz > 0 else 0
+        return KnownBits(width, hi_zeros | (a.zeros & low_preserve), a.ones & low_preserve)
 
     if op is Op.SREM:
         a, b = args
         if b.is_zero:
             return KnownBits.bottom(width)
-        # If a and b both have trailing zeros, srem(a, b) also has at least min(tz(a), tz(b)) trailing zeros
-        tz = min(a.count_trailing_zeros(), b.count_trailing_zeros())
-        lo_zeros = (1 << tz) - 1 if tz > 0 else 0
-        # If a is known non-negative, result is non-negative
+        # Since r = a - trunc_div(a, b) * b, modulo 2^tz(b) we have r ≡ a (mod 2^tz(b))!
+        b_tz = b.count_trailing_zeros()
+        low_preserve = (1 << b_tz) - 1 if b_tz > 0 else 0
         sign_zero = (1 << (width - 1)) if a.is_non_negative else 0
-        return KnownBits(width, lo_zeros | sign_zero, 0)
+        return KnownBits(width, (a.zeros & low_preserve) | sign_zero, a.ones & low_preserve)
 
     if op in (Op.SHL, Op.SHL_NSW, Op.SHL_NUW, Op.SHL_NSW_NUW):
         a, b = args
-        if b.is_constant:
-            sh = int(b.constant_value)  # type: ignore[arg-type]
-            if sh >= width:
+        b_cv = b.constant_value
+        if b_cv is not None:
+            if b_cv >= width:
                 return KnownBits.bottom(width)
-            zeros = ((a.zeros << sh) | ((1 << sh) - 1)) & m
-            ones = (a.ones << sh) & m
+            zeros = ((a.zeros << b_cv) | ((1 << b_cv) - 1)) & m
+            ones = (a.ones << b_cv) & m
             return KnownBits(width, zeros, ones)
-        # Minimum shift amount is b.ones
         min_sh = b.ones
         if min_sh >= width:
             return KnownBits.bottom(width)
@@ -176,13 +170,13 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
 
     if op in (Op.LSHR, Op.LSHR_EXACT):
         a, b = args
-        if b.is_constant:
-            sh = int(b.constant_value)  # type: ignore[arg-type]
-            if sh >= width:
+        b_cv = b.constant_value
+        if b_cv is not None:
+            if b_cv >= width:
                 return KnownBits.bottom(width)
-            hi_zeros = m ^ ((1 << (width - sh)) - 1) if sh > 0 else 0
-            zeros = (a.zeros >> sh) | hi_zeros
-            ones = a.ones >> sh
+            hi_zeros = m ^ ((1 << (width - b_cv)) - 1) if b_cv > 0 else 0
+            zeros = (a.zeros >> b_cv) | hi_zeros
+            ones = a.ones >> b_cv
             return KnownBits(width, zeros, ones)
         min_sh = b.ones
         if min_sh >= width:
@@ -192,24 +186,35 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
 
     if op in (Op.ASHR, Op.ASHR_EXACT):
         a, b = args
-        if b.is_constant:
-            sh = int(b.constant_value)  # type: ignore[arg-type]
-            if sh >= width:
+        b_cv = b.constant_value
+        if b_cv is not None:
+            if b_cv >= width:
                 return KnownBits.bottom(width)
-            hi_mask = m ^ ((1 << (width - sh)) - 1) if sh > 0 else 0
-            zeros = a.zeros >> sh
-            ones = a.ones >> sh
+            hi_mask = m ^ ((1 << (width - b_cv)) - 1) if b_cv > 0 else 0
+            zeros = a.zeros >> b_cv
+            ones = a.ones >> b_cv
             if a.is_non_negative:
                 zeros |= hi_mask
             elif a.is_negative:
                 ones |= hi_mask
             return KnownBits(width, zeros, ones)
+        min_sh = b.ones
+        if min_sh >= width:
+            return KnownBits.bottom(width)
+        sign_and_shifted = (1 << (width - 1)) | (
+            (m ^ ((1 << (width - min_sh)) - 1)) if min_sh > 0 else 0
+        )
+        if a.is_non_negative:
+            return KnownBits(width, sign_and_shifted, 0)
+        if a.is_negative:
+            return KnownBits(width, 0, sign_and_shifted)
         return KnownBits.top(width)
 
     if op is Op.SELECT:
         c, t, f = args
-        if c.is_constant:
-            return t if c.constant_value == 1 else f
+        c_cv = c.constant_value
+        if c_cv is not None:
+            return t if c_cv == 1 else f
         return t.join(f)
 
     if op is Op.ZEXT:
@@ -219,21 +224,30 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
 
     if op is Op.SEXT:
         c = args[0]
-        if c.is_constant:
-            return KnownBits.constant(width, m if c.constant_value == 1 else 0)
+        c_cv = c.constant_value
+        if c_cv is not None:
+            return KnownBits.constant(width, m if c_cv == 1 else 0)
         return KnownBits.top(width)
 
     if op is Op.TRUNC:
         a = args[0]
         return KnownBits(1, a.zeros & 1, a.ones & 1)
 
-    if op is Op.ABS:
+    if op in (Op.ABS, Op.ABS_NSW):
         a = args[0]
         if a.is_non_negative:
             return a
+        if op is Op.ABS_NSW:
+            # INT_MIN is poison in ABS_NSW, so sign bit is guaranteed 0!
+            tz = a.count_trailing_zeros()
+            lo_z = (1 << tz) - 1 if tz > 0 else 0
+            if a.is_negative:
+                neg = _eval_kb_op(Op.NEG, (a,), width)
+                sign_bit = 1 << (width - 1)
+                return KnownBits(width, neg.zeros | sign_bit | lo_z, neg.ones & ~sign_bit)
+            return KnownBits(width, (1 << (width - 1)) | lo_z, 0)
         if a.is_negative:
             return _eval_kb_op(Op.NEG, (a,), width)
-        # Note: abs(INT_MIN) = INT_MIN, so sign bit is NOT guaranteed 0 unless a != INT_MIN!
         tz = a.count_trailing_zeros()
         return KnownBits(width, (1 << tz) - 1 if tz > 0 else 0, 0)
 
@@ -255,31 +269,73 @@ def _eval_kb_op(op: Op, args: tuple[KnownBits, ...], width: int) -> KnownBits:
             if (a.zeros & b.ones) or (a.ones & b.zeros):
                 return KnownBits.constant(1, 1)
             return KnownBits.top(1)
-        a_umin, a_umax = a.ones, (~a.zeros) & m
-        b_umin, b_umax = b.ones, (~b.zeros) & m
-        if op is Op.ICMP_ULT:
-            if a_umax < b_umin:
+        if op in (Op.ICMP_ULT, Op.ICMP_ULE, Op.ICMP_UGT, Op.ICMP_UGE):
+            a_umin, a_umax = a.ones, (~a.zeros) & m
+            b_umin, b_umax = b.ones, (~b.zeros) & m
+            if op is Op.ICMP_ULT:
+                if a_umax < b_umin:
+                    return KnownBits.constant(1, 1)
+                if a_umin >= b_umax:
+                    return KnownBits.constant(1, 0)
+            elif op is Op.ICMP_ULE:
+                if a_umax <= b_umin:
+                    return KnownBits.constant(1, 1)
+                if a_umin > b_umax:
+                    return KnownBits.constant(1, 0)
+            elif op is Op.ICMP_UGT:
+                if a_umin > b_umax:
+                    return KnownBits.constant(1, 1)
+                if a_umax <= b_umin:
+                    return KnownBits.constant(1, 0)
+            elif op is Op.ICMP_UGE:
+                if a_umin >= b_umax:
+                    return KnownBits.constant(1, 1)
+                if a_umax < b_umin:
+                    return KnownBits.constant(1, 0)
+            return KnownBits.top(1)
+
+        # Signed comparisons via exact signed projection of KnownBits
+        a_smin, a_smax = _kb_signed_bounds(a)
+        b_smin, b_smax = _kb_signed_bounds(b)
+        if op is Op.ICMP_SLT:
+            if a_smax < b_smin:
                 return KnownBits.constant(1, 1)
-            if a_umin >= b_umax:
+            if a_smin >= b_smax:
                 return KnownBits.constant(1, 0)
-        elif op is Op.ICMP_ULE:
-            if a_umax <= b_umin:
+        elif op is Op.ICMP_SLE:
+            if a_smax <= b_smin:
                 return KnownBits.constant(1, 1)
-            if a_umin > b_umax:
+            if a_smin > b_smax:
                 return KnownBits.constant(1, 0)
-        elif op is Op.ICMP_UGT:
-            if a_umin > b_umax:
+        elif op is Op.ICMP_SGT:
+            if a_smin > b_smax:
                 return KnownBits.constant(1, 1)
-            if a_umax <= b_umin:
+            if a_smax <= b_smin:
                 return KnownBits.constant(1, 0)
-        elif op is Op.ICMP_UGE:
-            if a_umin >= b_umax:
+        elif op is Op.ICMP_SGE:
+            if a_smin >= b_smax:
                 return KnownBits.constant(1, 1)
-            if a_umax < b_umin:
+            if a_smax < b_smin:
                 return KnownBits.constant(1, 0)
         return KnownBits.top(1)
 
     return KnownBits.top(out_w)
+
+
+def _kb_signed_bounds(kb: KnownBits) -> tuple[int, int]:
+    """Exact (smin, smax) signed bounds of non-bottom KnownBits."""
+    w = kb.width
+    m = bitmask(w)
+    sign_mask = 1 << (w - 1)
+    if (kb.zeros & sign_mask) or (kb.ones & sign_mask):
+        lo_u = kb.ones
+        hi_u = (~kb.zeros) & m
+    else:
+        lo_u = kb.ones | sign_mask
+        hi_u = ((~kb.zeros) & m) & (~sign_mask)
+    lo_s = lo_u - (1 << w) if (lo_u & sign_mask) else lo_u
+    hi_s = hi_u - (1 << w) if (hi_u & sign_mask) else hi_u
+    return lo_s, hi_s
 
 
 def _eval_ucr_op(op: Op, args: tuple[UConstRange, ...], width: int) -> UConstRange:
@@ -287,8 +343,9 @@ def _eval_ucr_op(op: Op, args: tuple[UConstRange, ...], width: int) -> UConstRan
     if any(a.is_bottom for a in args):
         return UConstRange.bottom(out_w)
 
-    if all(a.is_constant for a in args):
-        c_args = tuple(int(a.constant_value) for a in args)  # type: ignore[arg-type]
+    const_vals = [a.constant_value for a in args]
+    if all(v is not None for v in const_vals):
+        c_args = tuple(v for v in const_vals if v is not None)
         res = eval_concrete_op(op, c_args, width)
         if res is None:
             return UConstRange.bottom(out_w)
@@ -355,7 +412,6 @@ def _eval_ucr_op(op: Op, args: tuple[UConstRange, ...], width: int) -> UConstRan
 
     if op in (Op.OR, Op.OR_DISJOINT):
         a, b = args
-        # Sound upper bound: all bits up to max(a.hi, b.hi).bit_length()
         hi_bits = max(a.hi, b.hi).bit_length()
         hi_ub = ((1 << hi_bits) - 1) if hi_bits > 0 else 0
         return UConstRange(width, max(a.lo, b.lo), min(m, hi_ub))
@@ -391,6 +447,26 @@ def _eval_ucr_op(op: Op, args: tuple[UConstRange, ...], width: int) -> UConstRan
         b_hi = min(b.hi, width - 1)
         return UConstRange(width, a.lo >> b_hi, a.hi >> b.lo)
 
+    if op in (Op.ASHR, Op.ASHR_EXACT):
+        a, b = args
+        if b.lo >= width:
+            return UConstRange.bottom(width)
+        b_hi = min(b.hi, width - 1)
+        if a.hi < (1 << (width - 1)):
+            return UConstRange(width, a.lo >> b_hi, a.hi >> b.lo)
+        return UConstRange.top(width)
+
+    if op in (Op.ABS, Op.ABS_NSW):
+        a = args[0]
+        sign_bit = 1 << (width - 1)
+        if a.hi < sign_bit:
+            return a
+        if op is Op.ABS_NSW:
+            if a.lo == sign_bit and a.hi == sign_bit:
+                return UConstRange.bottom(width)
+            return UConstRange(width, 0, sign_bit - 1)
+        return UConstRange.top(width)
+
     if op is Op.UMIN:
         a, b = args
         return UConstRange(width, min(a.lo, b.lo), min(a.hi, b.hi))
@@ -401,8 +477,9 @@ def _eval_ucr_op(op: Op, args: tuple[UConstRange, ...], width: int) -> UConstRan
 
     if op is Op.SELECT:
         c, t, f = args
-        if c.is_constant:
-            return t if c.constant_value == 1 else f
+        c_cv = c.constant_value
+        if c_cv is not None:
+            return t if c_cv == 1 else f
         return t.join(f)
 
     if op is Op.ZEXT:
@@ -468,8 +545,9 @@ def _eval_scr_op(op: Op, args: tuple[SConstRange, ...], width: int) -> SConstRan
     if any(a.is_bottom for a in args):
         return SConstRange.bottom(out_w)
 
-    if all(a.is_constant for a in args):
-        c_args = tuple(int(a.constant_value) for a in args)  # type: ignore[arg-type]
+    const_vals = [a.constant_value for a in args]
+    if all(v is not None for v in const_vals):
+        c_args = tuple(v for v in const_vals if v is not None)
         res = eval_concrete_op(op, c_args, width)
         if res is None:
             return SConstRange.bottom(out_w)
@@ -514,6 +592,66 @@ def _eval_scr_op(op: Op, args: tuple[SConstRange, ...], width: int) -> SConstRan
             return SConstRange(width, lo, hi)
         return SConstRange.top(width)
 
+    if op in (Op.SDIV, Op.SDIV_EXACT):
+        a, b = args
+        if b.lo == 0 and b.hi == 0:
+            return SConstRange.bottom(width)
+        if b.lo > 0 or b.hi < 0:
+            # Exclude poison INT_MIN / -1
+            if a.lo == smin and b.lo <= -1 <= b.hi:
+                if a.hi == smin and b.lo == -1 and b.hi == -1:
+                    return SConstRange.bottom(width)
+                return SConstRange.top(width)
+            corners = [
+                _trunc_sdiv(a.lo, b.lo),
+                _trunc_sdiv(a.lo, b.hi),
+                _trunc_sdiv(a.hi, b.lo),
+                _trunc_sdiv(a.hi, b.hi),
+            ]
+            return SConstRange(width, min(corners), max(corners))
+        return SConstRange.top(width)
+
+    if op in (Op.UDIV, Op.UDIV_EXACT):
+        a, b = args
+        if b.lo == 0 and b.hi == 0:
+            return SConstRange.bottom(width)
+        if a.lo >= 0 and b.lo >= 1:
+            return SConstRange(width, a.lo // b.hi, a.hi // b.lo)
+        return SConstRange.top(width)
+
+    if op is Op.UREM:
+        a, b = args
+        if b.lo == 0 and b.hi == 0:
+            return SConstRange.bottom(width)
+        if a.lo >= 0 and b.lo >= 1:
+            return SConstRange(width, 0, min(a.hi, b.hi - 1))
+        return SConstRange.top(width)
+
+    if op is Op.SREM:
+        a, b = args
+        if b.lo == 0 and b.hi == 0:
+            return SConstRange.bottom(width)
+        if b.lo > smin:
+            max_mag = max(abs(b.lo), abs(b.hi))
+            if max_mag >= 1:
+                bound = max_mag - 1
+                if a.lo >= 0:
+                    return SConstRange(width, 0, min(a.hi, bound))
+                if a.hi <= 0 and a.lo > smin:
+                    return SConstRange(width, max(a.lo, -bound), 0)
+                return SConstRange(width, -bound, bound)
+        return SConstRange.top(width)
+
+    if op is Op.AND:
+        a, b = args
+        if a.lo >= 0 and b.lo >= 0:
+            return SConstRange(width, 0, min(a.hi, b.hi))
+        if a.lo >= 0:
+            return SConstRange(width, 0, a.hi)
+        if b.lo >= 0:
+            return SConstRange(width, 0, b.hi)
+        return SConstRange.top(width)
+
     if op is Op.NEG:
         a = args[0]
         if a.lo > smin:
@@ -524,10 +662,17 @@ def _eval_scr_op(op: Op, args: tuple[SConstRange, ...], width: int) -> SConstRan
         a = args[0]
         return SConstRange(width, -a.hi - 1, -a.lo - 1)
 
-    if op is Op.ABS:
+    if op in (Op.ABS, Op.ABS_NSW):
         a = args[0]
         if a.lo >= 0:
             return a
+        if op is Op.ABS_NSW:
+            if a.lo == smin and a.hi == smin:
+                return SConstRange.bottom(width)
+            eff_lo = max(smin + 1, a.lo)
+            if a.hi <= 0:
+                return SConstRange(width, -a.hi, -eff_lo)
+            return SConstRange(width, 0, max(-eff_lo, a.hi))
         if a.hi <= 0 and a.lo > smin:
             return SConstRange(width, -a.hi, -a.lo)
         if a.lo > smin:
@@ -542,9 +687,38 @@ def _eval_scr_op(op: Op, args: tuple[SConstRange, ...], width: int) -> SConstRan
         a, b = args
         return SConstRange(width, max(a.lo, b.lo), max(a.hi, b.hi))
 
+    if op in (Op.SHL, Op.SHL_NSW, Op.SHL_NUW, Op.SHL_NSW_NUW):
+        a, b = args
+        if b.lo >= width or b.hi < 0:
+            return SConstRange.bottom(width)
+        if b.lo >= 0:
+            b_hi = min(b.hi, width - 1)
+            corners = [a.lo << b.lo, a.lo << b_hi, a.hi << b.lo, a.hi << b_hi]
+            lo, hi = min(corners), max(corners)
+            if op in (Op.SHL_NSW, Op.SHL_NSW_NUW):
+                if hi < smin or lo > smax:
+                    return SConstRange.bottom(width)
+                return SConstRange(width, max(smin, lo), min(smax, hi))
+            if smin <= lo and hi <= smax:
+                return SConstRange(width, lo, hi)
+        return SConstRange.top(width)
+
+    if op in (Op.LSHR, Op.LSHR_EXACT):
+        a, b = args
+        if b.lo >= width or b.hi < 0:
+            return SConstRange.bottom(width)
+        if a.lo >= 0 and b.lo >= 0:
+            b_hi = min(b.hi, width - 1)
+            return SConstRange(width, a.lo >> b_hi, a.hi >> b.lo)
+        if b.lo >= 1:
+            return SConstRange(width, 0, smax)
+        return SConstRange.top(width)
+
     if op in (Op.ASHR, Op.ASHR_EXACT):
         a, b = args
-        if b.lo >= 0 and b.lo < width:
+        if b.lo >= width or b.hi < 0:
+            return SConstRange.bottom(width)
+        if 0 <= b.lo < width:
             b_hi = min(b.hi, width - 1)
             corners = [a.lo >> b.lo, a.lo >> b_hi, a.hi >> b.lo, a.hi >> b_hi]
             return SConstRange(width, min(corners), max(corners))
@@ -552,13 +726,13 @@ def _eval_scr_op(op: Op, args: tuple[SConstRange, ...], width: int) -> SConstRan
 
     if op is Op.SELECT:
         c, t, f = args
-        if c.is_constant:
-            return t if c.constant_value == 1 else f
+        c_cv = c.constant_value
+        if c_cv is not None:
+            return t if c_cv == 1 else f
         return t.join(f)
 
     if op is Op.ZEXT:
         c = args[0]
-        # In SConstRange(width=1), 0 is 0 and 1 is -1!
         vals = {0 if s == 0 else 1 for s in range(c.lo, c.hi + 1)}
         return SConstRange(width, min(vals), max(vals))
 
@@ -616,9 +790,36 @@ def _eval_scr_op(op: Op, args: tuple[SConstRange, ...], width: int) -> SConstRan
 
 
 def eval_base_op(op: Op, domain: DomainKind, width: int, args: tuple[DomainVal, ...]) -> DomainVal:
-    """Evaluate built-in sound per-instruction abstract transformer."""
+    """Evaluate built-in sound per-instruction abstract transformer (strictly typed)."""
     if domain is DomainKind.KNOWN_BITS:
-        return _eval_kb_op(op, args, width)  # type: ignore[arg-type]
+        kb_args = tuple(a for a in args if isinstance(a, KnownBits))
+        if len(kb_args) != len(args):
+            raise TypeError("Expected KnownBits arguments")
+        return _eval_kb_op(op, kb_args, width)
+
     if domain is DomainKind.UCONST_RANGE:
-        return _eval_ucr_op(op, args, width)  # type: ignore[arg-type]
-    return _eval_scr_op(op, args, width)  # type: ignore[arg-type]
+        ucr_args = tuple(a for a in args if isinstance(a, UConstRange))
+        if len(ucr_args) != len(args):
+            raise TypeError("Expected UConstRange arguments")
+        return _eval_ucr_op(op, ucr_args, width)
+
+    scr_args = tuple(a for a in args if isinstance(a, SConstRange))
+    if len(scr_args) != len(args):
+        raise TypeError("Expected SConstRange arguments")
+    return _eval_scr_op(op, scr_args, width)
+
+
+def eval_sequential_base(
+    pat: Pattern,
+    domain: DomainKind,
+    width: int,
+    inputs: tuple[DomainVal, ...],
+) -> DomainVal:
+    """Evaluate sequential composition over `pat` using the deployed runtime `eval_base_op`."""
+    env: dict[str, DomainVal] = {
+        inp.name: aval for inp, aval in zip(pat.inputs, inputs, strict=True)
+    }
+    for node in pat.nodes:
+        arg_vals = tuple(env[a] for a in node.args)
+        env[node.id] = eval_base_op(node.op, domain, width, arg_vals)
+    return env[pat.root]

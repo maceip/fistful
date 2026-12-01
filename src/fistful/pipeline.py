@@ -3,19 +3,20 @@
 Orchestrates:
   0. Baseline static analysis
   1. Pattern mining (Section 4.1)
-  2. Completeness-driven pattern reduction & canonicalization (Section 4.2)
+  2. Completeness-driven pattern reduction & canonicalization with alarm provenance (Section 4.2)
   3. Abstract input profiling (Section 4.3)
-  4. Bitwuzla SMT best-local-transformer synthesis + intra/cross pruning (Section 3.3, 4.3)
+  4. Bitwuzla SMT synthesis + universal parametric rules + two-tier independent audit
   5. Deployment & before/after false-positive / precision evaluation
 """
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
+import time
 from typing import Any
 
 from .analyzer import AnalysisReport, InputProfiler, PatternMiner, SafetyFinding, StaticAnalyzer
+from .audit import IndependentSoundnessAuditor
 from .completeness import reduce_and_canonicalize_patterns
 from .domains import DomainKind
 from .ir import Pattern
@@ -44,6 +45,7 @@ class PipelineConfig:
     smt_timeout_ms: int = 2000
     verify_soundness: bool = True
     generalize_inputs: bool = True
+    synthesize_parametric: bool = True
     keep_bottom: bool = False
     alarm_only_mining: bool = False
 
@@ -55,11 +57,13 @@ class FunnelStats:
     observed_inputs: dict[str, int] = field(default_factory=dict)
     retained_tables: dict[str, int] = field(default_factory=dict)
     retained_rows: dict[str, int] = field(default_factory=dict)
+    retained_parametric_rules: dict[str, int] = field(default_factory=dict)
     pruned_intra: int = 0
     pruned_cross: int = 0
     smt_queries: int = 0
     verified_entries: int = 0
     failed_verifications: int = 0
+    independent_auditor_used: bool = False
     synthesis_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,11 +73,13 @@ class FunnelStats:
             "observed_inputs": self.observed_inputs,
             "retained_tables": self.retained_tables,
             "retained_rows": self.retained_rows,
+            "retained_parametric_rules": self.retained_parametric_rules,
             "pruned_intra": self.pruned_intra,
             "pruned_cross": self.pruned_cross,
             "smt_queries": self.smt_queries,
             "verified_entries": self.verified_entries,
             "failed_verifications": self.failed_verifications,
+            "independent_auditor_used": self.independent_auditor_used,
             "synthesis_ms": round(self.synthesis_ms, 2),
         }
 
@@ -88,16 +94,19 @@ class PipelineResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema": "fistful.report.v1",
             "baseline": {
                 "total_checks": self.baseline.total_checks,
                 "safe": len(self.baseline.safe_checks),
                 "alarms": len(self.baseline.alarms),
+                "unreachable": len(self.baseline.unreachable_checks),
                 "metrics": self.baseline.metrics.to_dict(),
             },
             "deployed": {
                 "total_checks": self.deployed.total_checks,
                 "safe": len(self.deployed.safe_checks),
                 "alarms": len(self.deployed.alarms),
+                "unreachable": len(self.deployed.unreachable_checks),
                 "metrics": self.deployed.metrics.to_dict(),
             },
             "eliminated_false_positives": len(self.eliminated_alarms),
@@ -112,11 +121,7 @@ def run_pipeline(
     eval_modules: list[IRModule] | None = None,
     config: PipelineConfig | None = None,
 ) -> PipelineResult:
-    """Execute the full SimplyTheBest profile-guided static analysis pipeline.
-
-    If `eval_modules` is provided, synthesizes tables on `train_modules` and
-    evaluates generalization on held-out `eval_modules` (Section 6.4).
-    """
+    """Execute the full SimplyTheBest profile-guided static analysis pipeline."""
     cfg = config or PipelineConfig()
     target_eval = eval_modules if eval_modules is not None else train_modules
     funnel = FunnelStats()
@@ -130,12 +135,12 @@ def run_pipeline(
     mining_analyzer = StaticAnalyzer(library=None, miner=miner, max_depth=cfg.max_depth)
     mining_analyzer.analyze_modules(train_modules)
 
-    # 2. Completeness-based pattern reduction & canonicalization
+    # 2. Completeness-based pattern reduction & canonicalization (preserving alarm provenance!)
     selected_patterns: dict[tuple[DomainKind, int], list[Pattern]] = {}
     for dk in cfg.domains:
         raw_total = 0
         red_total = 0
-        scored: list[tuple[int, int, int, Pattern]] = []  # (alarm_flag, freq, width, pat)
+        scored: list[tuple[int, int, int, Pattern]] = []
 
         for width, raw_map in miner.patterns[dk].items():
             raw_total += len(raw_map)
@@ -145,11 +150,12 @@ def run_pipeline(
                 if cfg.alarm_only_mining
                 else raw_map
             )
-            reduced = reduce_and_canonicalize_patterns(source_map, dk)
+            reduced, reduced_alarm_keys = reduce_and_canonicalize_patterns(
+                source_map, dk, alarm_raw_keys=alarm_keys
+            )
             red_total += len(reduced)
             for key, (pat, cnt) in reduced.items():
-                # Prioritize patterns observed at unresolved alarm sites, then frequency
-                at_alarm = 1 if key in alarm_keys else 0
+                at_alarm = 1 if key in reduced_alarm_keys else 0
                 scored.append((at_alarm, cnt, width, pat))
 
         funnel.raw_patterns[dk.value] = raw_total
@@ -164,9 +170,10 @@ def run_pipeline(
     prof_analyzer = StaticAnalyzer(library=None, profiler=profiler, max_depth=cfg.max_depth)
     prof_analyzer.analyze_modules(train_modules)
 
-    # 4. SMT synthesis + intra-table & cross-pattern subsumption pruning
+    # 4. SMT synthesis + parametric rules + intra/cross subsumption pruning + independent audit
     t_synth0 = time.perf_counter()
     synth = SMTSynthesizer(timeout_ms=cfg.smt_timeout_ms)
+    auditor = IndependentSoundnessAuditor(timeout_ms=cfg.smt_timeout_ms)
     synthesized_tables: list[LookupTableTransformer] = []
     obs_by_domain: dict[str, int] = {dk.value: 0 for dk in cfg.domains}
 
@@ -184,10 +191,12 @@ def run_pipeline(
             keep_bottom=cfg.keep_bottom,
             verify_soundness=cfg.verify_soundness,
             generalize_inputs=cfg.generalize_inputs,
+            synthesize_parametric=cfg.synthesize_parametric,
+            auditor=auditor if cfg.verify_soundness else None,
         )
         funnel.smt_queries += tbl.stats.smt_queries
         funnel.pruned_intra += tbl.stats.pruned_intra
-        if tbl.entries:
+        if tbl.is_non_empty:
             synthesized_tables.append(tbl)
 
     funnel.observed_inputs = obs_by_domain
@@ -204,11 +213,15 @@ def run_pipeline(
         dom_tbls = [t for t in library.tables if t.domain is dk]
         funnel.retained_tables[dk.value] = len(dom_tbls)
         funnel.retained_rows[dk.value] = sum(len(t.entries) for t in dom_tbls)
+        funnel.retained_parametric_rules[dk.value] = sum(
+            len(t.parametric_rules) for t in dom_tbls
+        )
 
     if cfg.verify_soundness:
-        v_ok, v_fail = library.verify_all_sound(synth)
+        v_ok, v_fail = library.verify_all_sound(synth, auditor=auditor)
         funnel.verified_entries = v_ok
         funnel.failed_verifications = v_fail
+        funnel.independent_auditor_used = True
 
     funnel.synthesis_ms = (time.perf_counter() - t_synth0) * 1000.0
 
@@ -216,7 +229,6 @@ def run_pipeline(
     deployed_analyzer = StaticAnalyzer(library=library, max_depth=cfg.max_depth)
     deployed_report = deployed_analyzer.analyze_modules(target_eval)
 
-    # Identify alarms present in baseline that are now proven safe!
     deployed_safe_keys = {
         (f.source_file, f.function, f.line_no, f.rule_id, f.expression)
         for f in deployed_report.safe_checks

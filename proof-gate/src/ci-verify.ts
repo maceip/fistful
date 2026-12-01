@@ -4,7 +4,8 @@
  * Reads artifacts produced by `fistful demo --out <dir>` and
  * `fistful verify-completeness --json <dir>/completeness.json`, binds each
  * artifact to an opaque compile-time name via `@gdp-ts/core`'s `name()`, runs
- * all four trusted provers, and emits `<dir>/gdp-release-certificate.json`.
+ * all four trusted provers (including live Bitwuzla + 2w-bit LangRef SMT re-audit
+ * and SHA-256 cross-artifact verification), and emits `<dir>/gdp-release-certificate.json`.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -21,7 +22,7 @@ import {
   parseCompletenessReport,
   parseJsonUnknown,
   parsePipelineReport,
-  parseTableArtifact,
+  parseTableArtifactFromText,
 } from "./lib/ids.ts";
 import { proveCompletenessVerified } from "./proofs/completeness.ts";
 import { proveFalsePositiveFree } from "./proofs/false-positive-free.ts";
@@ -38,19 +39,27 @@ export function verifyStaticAnalysisBundle(
     name(rawCompleteness, (completeness) => {
       const smtSoundness = proveSmtSoundness(tables);
       if (!smtSoundness) {
-        throw new Error("PROOF FAILED: SmtSoundnessVerified — tables contain unverified or inconsistent rows");
+        throw new Error(
+          "PROOF FAILED: SmtSoundnessVerified — live Bitwuzla/2w-bit audit or row metadata failed",
+        );
       }
       const completenessProof = proveCompletenessVerified(completeness);
       if (!completenessProof) {
-        throw new Error("PROOF FAILED: CompletenessVerified — completeness verification failed or incomplete");
+        throw new Error(
+          "PROOF FAILED: CompletenessVerified — exhaustive completeness enumeration failed",
+        );
       }
       const falsePositiveFree = proveFalsePositiveFree(tables, report);
       if (!falsePositiveFree) {
-        throw new Error("PROOF FAILED: ZeroFalsePositives — alarms remain or report does not match tables");
+        throw new Error(
+          "PROOF FAILED: ZeroFalsePositives — alarms remain or SHA-256 / summary mismatch",
+        );
       }
       const zeroFalseNegatives = proveZeroFalseNegatives(tables, bugs);
       if (!zeroFalseNegatives) {
-        throw new Error("PROOF FAILED: ZeroFalseNegatives — soundness regression on true_bugs.c");
+        throw new Error(
+          "PROOF FAILED: ZeroFalseNegatives — SHA-256 mismatch or alarm-set inclusion failed on true_bugs.c",
+        );
       }
       return emitVerifiedReleaseCertificate(tables, report, bugs, completeness, {
         smtSoundness,
@@ -70,7 +79,8 @@ function loadJson(dir: string, filename: string): unknown {
 const isMain = process.argv[1]?.endsWith("ci-verify.ts") ?? false;
 if (isMain) {
   const outDir = process.argv[2] ?? "../out";
-  const tables = parseTableArtifact(loadJson(outDir, "tables.json"));
+  const rawTablesText = readFileSync(resolve(outDir, "tables.json"), "utf8");
+  const tables = parseTableArtifactFromText(rawTablesText);
   const report = parsePipelineReport(loadJson(outDir, "report.json"));
   const bugs = parseBugSuiteReport(loadJson(outDir, "bug_suite.json"));
   const completeness = parseCompletenessReport(loadJson(outDir, "completeness.json"));
@@ -81,9 +91,18 @@ if (isMain) {
 
   console.log("PASS [@gdp-ts/core CI Proof Gate]");
   console.log(`  Proofs minted   : ${Object.values(cert.proofs).join(", ")}`);
-  console.log(`  Tables / rows   : ${cert.summary.tables} tables, ${cert.summary.rows} SMT-verified rows`);
-  console.log(`  Completeness    : ${cert.summary.completenessEntries} entries verified at width ${cert.summary.completenessWidth}`);
-  console.log(`  Safe checks     : ${cert.summary.safeChecksProven} proven safe (${cert.summary.falsePositivesEliminated} false positives eliminated)`);
-  console.log(`  Soundness check : ${cert.summary.realBugsCaught} real vulnerabilities caught (0 false negatives)`);
+  console.log(`  Tables SHA-256  : ${cert.tablesSha256}`);
+  console.log(
+    `  Tables / items  : ${cert.summary.tables} tables, ${cert.summary.rows} rows, ${cert.summary.parametricRules} parametric rules (live SMT audited)`,
+  );
+  console.log(
+    `  Completeness    : ${cert.summary.completenessEntries} entries (${cert.summary.completenessEvaluations.toLocaleString()} concrete evals at width ${cert.summary.completenessWidth})`,
+  );
+  console.log(
+    `  Safe checks     : ${cert.summary.safeChecksProven} proven safe (${cert.summary.falsePositivesEliminated} false positives eliminated)`,
+  );
+  console.log(
+    `  Soundness check : ${cert.summary.realBugsCaught} real vulnerabilities caught (100% alarm-set inclusion)`,
+  );
   console.log(`  Certificate     : ${certPath}`);
 }

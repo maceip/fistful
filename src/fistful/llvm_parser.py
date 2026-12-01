@@ -1,27 +1,31 @@
-"""Real LLVM IR (.ll) parser and Clang C-to-LLVM-IR frontend with SSA promotion.
+"""LLVM IR (.ll) parser, sound Braun-et-al. SSA promoter (mem2reg), and Clang C frontend.
 
-Parses LLVM 18+ textual IR emitted by `clang -S -emit-llvm` (or hand-written .ll
-files), promotes scalar stack allocas to SSA values (mem2reg), lifts pure diamond
-ternary CFGs to `select` instructions, and preserves buffer allocation sizes for
-static bounds checking.
+Handles:
+  - LLVM 18–21 textual IR (including `samesign`, `nneg`, `nuw`/`nusw` GEPs, multi-line `switch`)
+  - Sound RPO + phi-inserting SSA promotion (Braun et al., CC 2013) preserving loop back-edges,
+    single-arm conditionals, uninitialized scalar reads (`UndefVal`), and local pointer aliases
+  - Pure diamond ternary-to-`select` lifting (excluding potentially-UB speculative ops)
+  - Exact two's-complement ICmp constant-boundary & negated-`select` canonicalization
+  - Struct-field and multi-index fixed-buffer GEP tracking
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from pathlib import Path
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
+from .domains import bitmask, signed_max, to_signed, to_unsigned
 from .ir import Op
 
 
 @dataclass(frozen=True)
 class ConstInt:
     width: int
-    value: int  # stored as raw int (may be negative from IR, masked by width when used)
+    value: int
 
     def __str__(self) -> str:
         return f"i{self.width} {self.value}"
@@ -36,13 +40,24 @@ class SSARef:
         return self.name
 
 
-IRValue = ConstInt | SSARef
+@dataclass(frozen=True)
+class UndefVal:
+    """LLVM `undef` or `poison` value (never treated as constant 0)."""
+
+    width: int
+    is_poison: bool = False
+
+    def __str__(self) -> str:
+        return "poison" if self.is_poison else "undef"
+
+
+IRValue = ConstInt | SSARef | UndefVal
 
 
 @dataclass
 class IRInst:
     result: str | None
-    kind: str  # op | cast_width | alloca | gep | load | store | phi | call | br | ret | other
+    kind: str  # op | cast_width | alloca | gep | load | store | phi | call | br | switch | ret | other
     width: int = 0
     op: Op | None = None
     args: tuple[IRValue, ...] = ()
@@ -80,11 +95,15 @@ class IRFunction:
 class IRModule:
     functions: list[IRFunction]
     source_file: str = "<memory>"
+    struct_array_fields: dict[tuple[str, int], int] = field(default_factory=dict)
 
 
 _INT_TY_RE = re.compile(r"^i(\d+)$")
 _DEFINE_RE = re.compile(r"define\s+.*?@([\w.\-$]+)\s*\(([^)]*)\)")
 _LABEL_RE = re.compile(r"^([\w.\-$]+):")
+_STRUCT_DEF_RE = re.compile(r"^(%[\w.\-$]+)\s*=\s*type\s*\{(.+)\}$")
+
+_PURE_SPECULATE_KINDS: frozenset[str] = frozenset({"op", "cast_width"})
 
 
 def _parse_int_width(ty: str) -> int:
@@ -92,27 +111,55 @@ def _parse_int_width(ty: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _split_top_level_commas(text: str) -> list[str]:
+    """Split `text` by commas only at nesting depth 0 of (), [], <>, {}."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    openers = "([<{"
+    closers = ")]>}"
+    for ch in text:
+        if ch in openers:
+            depth += 1
+            cur.append(ch)
+        elif ch in closers:
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def _strip_metadata_and_comments(line: str) -> str:
-    # Remove trailing '; comment'
     if ";" in line:
         line = line.split(";", 1)[0]
-    # Remove trailing ', !tbaa !5' / ', !dbg !10' metadata annotations
     line = re.sub(r",\s*![\w.]+\s+![\w.{}\"]+", "", line)
     return line.strip()
 
 
 def _parse_operand(tok: str, width: int) -> IRValue:
     tok = tok.strip()
+    eff_w = width if width > 0 else 64
     if tok.startswith("%"):
         return SSARef(tok, width)
     if tok == "true":
         return ConstInt(1, 1)
     if tok == "false":
         return ConstInt(1, 0)
-    if tok in ("undef", "poison", "null", "zeroinitializer"):
-        return ConstInt(width if width > 0 else 64, 0)
+    if tok == "undef":
+        return UndefVal(eff_w, is_poison=False)
+    if tok == "poison":
+        return UndefVal(eff_w, is_poison=True)
+    if tok in ("null", "zeroinitializer"):
+        return ConstInt(eff_w, 0)
     try:
-        return ConstInt(width if width > 0 else 64, int(tok, 0))
+        return ConstInt(eff_w, int(tok, 0))
     except ValueError:
         return SSARef(tok, width)
 
@@ -190,7 +237,21 @@ _ICMP_MAP: dict[str, Op] = {
 }
 
 
-def _parse_inst(line: str, line_no: int) -> IRInst | None:
+def _parse_gep_indices(raw_indices: str) -> list[IRValue]:
+    indices: list[IRValue] = []
+    for part in _split_top_level_commas(raw_indices):
+        pm = re.match(r"^(?:inrange\s+)?(i\d+)\s+(.+)$", part.strip())
+        if pm:
+            iw = _parse_int_width(pm.group(1))
+            indices.append(_parse_operand(pm.group(2), iw))
+    return indices
+
+
+def _parse_inst(
+    line: str,
+    line_no: int,
+    struct_arrays: dict[tuple[str, int], int],
+) -> IRInst | None:
     clean = _strip_metadata_and_comments(line)
     if not clean or clean in ("{", "}"):
         return None
@@ -202,9 +263,8 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
         result = lhs.strip()
         rhs = rhs.strip()
 
-    # 1. alloca
+    # 1. alloca (arrays, scalars, pointers, or structs)
     if rhs.startswith("alloca "):
-        # e.g. alloca [16 x i32], align 16  OR  alloca i32, align 4
         m_arr = re.match(r"alloca\s+\[(\d+)\s+x\s+([^\]]+)\]", rhs)
         if m_arr:
             count = int(m_arr.group(1))
@@ -217,101 +277,151 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
                 line_no=line_no,
                 raw=clean,
             )
-        m_scalar = re.match(r"alloca\s+(i\d+|ptr)", rhs)
+        m_scalar = re.match(r"alloca\s+(i\d+|ptr)\b", rhs)
         if m_scalar:
             w = _parse_int_width(m_scalar.group(1))
             return IRInst(
                 result=result,
                 kind="alloca",
                 width=0,
-                extra={"is_array": False, "scalar_width": w},
+                extra={"is_array": False, "is_promotable": True, "scalar_width": w},
                 line_no=line_no,
                 raw=clean,
             )
-        return IRInst(result=result, kind="alloca", extra={"is_array": False}, line_no=line_no, raw=clean)
+        m_struct = re.match(r"alloca\s+(%[\w.\-$]+)", rhs)
+        if m_struct:
+            return IRInst(
+                result=result,
+                kind="alloca",
+                width=0,
+                extra={"is_array": False, "is_promotable": False, "struct_type": m_struct.group(1)},
+                line_no=line_no,
+                raw=clean,
+            )
+        return IRInst(
+            result=result,
+            kind="alloca",
+            extra={"is_array": False, "is_promotable": False},
+            line_no=line_no,
+            raw=clean,
+        )
 
     # 2. store
     if rhs.startswith("store "):
-        # store [volatile] i32 %0, ptr %3, align 4
-        m = re.match(r"store\s+(?:volatile\s+)?(i\d+|ptr)\s+([^,]+),\s*ptr\s+([^,]+)(?:,\s*align\s+(\d+))?", rhs)
+        m = re.match(
+            r"store\s+(volatile\s+)?(i\d+|ptr)\s+([^,]+),\s*ptr\s+([^,]+)(?:,\s*align\s+(\d+))?",
+            rhs,
+        )
         if m:
-            w = _parse_int_width(m.group(1))
-            val = _parse_operand(m.group(2), w)
-            ptr = SSARef(m.group(3).strip(), 0)
-            align = int(m.group(4)) if m.group(4) else 1
+            is_vol = bool(m.group(1))
+            w = _parse_int_width(m.group(2))
+            val = _parse_operand(m.group(3), w)
+            ptr = SSARef(m.group(4).strip(), 0)
+            align = int(m.group(5)) if m.group(5) else 1
             return IRInst(
                 result=None,
                 kind="store",
                 width=w,
                 args=(val, ptr),
-                extra={"align": align},
+                extra={"align": align, "volatile": is_vol},
                 line_no=line_no,
                 raw=clean,
             )
 
     # 3. load
     if rhs.startswith("load "):
-        # load [volatile] i32, ptr %3, align 4
-        m = re.match(r"load\s+(?:volatile\s+)?(i\d+|ptr),\s*ptr\s+([^,]+)(?:,\s*align\s+(\d+))?", rhs)
+        m = re.match(
+            r"load\s+(volatile\s+)?(i\d+|ptr),\s*ptr\s+([^,]+)(?:,\s*align\s+(\d+))?",
+            rhs,
+        )
         if m:
-            w = _parse_int_width(m.group(1))
-            ptr = SSARef(m.group(2).strip(), 0)
-            align = int(m.group(3)) if m.group(3) else 1
+            is_vol = bool(m.group(1))
+            w = _parse_int_width(m.group(2))
+            ptr = SSARef(m.group(3).strip(), 0)
+            align = int(m.group(4)) if m.group(4) else 1
             return IRInst(
                 result=result,
                 kind="load",
                 width=w,
                 args=(ptr,),
-                extra={"align": align},
+                extra={"align": align, "volatile": is_vol},
                 line_no=line_no,
                 raw=clean,
             )
 
-    # 4. getelementptr
+    # 4. getelementptr (array, struct field array, or pointer offset)
     if rhs.startswith("getelementptr "):
-        # getelementptr [inbounds] [nuw] [nusw] [16 x i32], ptr %5, i64 0, i64 %26
-        m_arr = re.match(
-            r"getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*\[(\d+)\s+x\s+([^\]]+)\],\s*ptr\s+([^,]+),\s*(.+)",
+        m_gep = re.match(
+            r"^getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*(.+)$",
             rhs,
         )
-        if m_arr:
-            arr_len = int(m_arr.group(1))
-            base = SSARef(m_arr.group(3).strip(), 0)
-            idx_parts = [p.strip() for p in m_arr.group(4).split(",")]
-            indices: list[IRValue] = []
-            for part in idx_parts:
-                pm = re.match(r"(i\d+)\s+(.+)", part)
-                if pm:
-                    iw = _parse_int_width(pm.group(1))
-                    indices.append(_parse_operand(pm.group(2), iw))
-            idx_val = indices[-1] if indices else ConstInt(64, 0)
-            return IRInst(
-                result=result,
-                kind="gep",
-                width=0,
-                args=(base, idx_val),
-                extra={"array_len": arr_len, "indices": indices},
-                line_no=line_no,
-                raw=clean,
-            )
-        # Scalar/pointer GEP: getelementptr [inbounds] [nuw] [nusw] i32, ptr %p, i64 %idx
-        m_ptr = re.match(
-            r"getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*([^,]+),\s*ptr\s+([^,]+),\s*(i\d+)\s+([^,]+)",
-            rhs,
-        )
-        if m_ptr:
-            base = SSARef(m_ptr.group(2).strip(), 0)
-            iw = _parse_int_width(m_ptr.group(3))
-            idx_val = _parse_operand(m_ptr.group(4), iw)
-            return IRInst(
-                result=result,
-                kind="gep",
-                width=0,
-                args=(base, idx_val),
-                extra={"array_len": None},
-                line_no=line_no,
-                raw=clean,
-            )
+        if m_gep:
+            parts = _split_top_level_commas(m_gep.group(1))
+            if len(parts) >= 3 and parts[1].startswith("ptr "):
+                base_ty = parts[0].strip()
+                base_ref = SSARef(parts[1][4:].strip(), 0)
+                indices = _parse_gep_indices(", ".join(parts[2:]))
+
+                m_arr_ty = re.match(r"^\[(\d+)\s+x\s+([^\]]+)\]$", base_ty)
+                if m_arr_ty and indices:
+                    arr_len = int(m_arr_ty.group(1))
+                    outer_indices = tuple(indices[:-1])
+                    idx_val = indices[-1]
+                    return IRInst(
+                        result=result,
+                        kind="gep",
+                        width=0,
+                        args=(base_ref, idx_val, *outer_indices),
+                        extra={
+                            "array_len": arr_len,
+                            "outer_indices": outer_indices,
+                            "indices": tuple(indices),
+                        },
+                        line_no=line_no,
+                        raw=clean,
+                    )
+
+                # Struct field array GEP: getelementptr %struct.S, ptr %p, i32 0, i32 FIELD, i64 %idx
+                if (
+                    base_ty.startswith("%")
+                    and len(indices) >= 3
+                    and isinstance(indices[1], ConstInt)
+                ):
+                    f_idx = indices[1].value
+                    s_arr_len = struct_arrays.get((base_ty, f_idx))
+                    if s_arr_len is not None:
+                        outer_indices = (indices[0], *indices[2:-1])
+                        idx_val = indices[-1]
+                        return IRInst(
+                            result=result,
+                            kind="gep",
+                            width=0,
+                            args=(base_ref, idx_val, *outer_indices),
+                            extra={
+                                "array_len": s_arr_len,
+                                "outer_indices": outer_indices,
+                                "indices": tuple(indices),
+                            },
+                            line_no=line_no,
+                            raw=clean,
+                        )
+
+                if indices:
+                    idx_val = indices[-1]
+                    outer_indices = tuple(indices[:-1])
+                    return IRInst(
+                        result=result,
+                        kind="gep",
+                        width=0,
+                        args=(base_ref, idx_val, *outer_indices),
+                        extra={
+                            "array_len": None,
+                            "outer_indices": outer_indices,
+                            "indices": tuple(indices),
+                        },
+                        line_no=line_no,
+                        raw=clean,
+                    )
 
     # 5. binary arithmetic / bitwise / shift
     m_bin = re.match(
@@ -358,7 +468,9 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
         )
 
     # 7. select
-    m_sel = re.match(r"^select\s+i1\s+([^,]+),\s*(i\d+)\s+([^,]+),\s*(i\d+)\s+(.+)$", rhs)
+    m_sel = re.match(
+        r"^select\s+(?:fast\s+)?i1\s+([^,]+),\s*(i\d+)\s+([^,]+),\s*(i\d+)\s+(.+)$", rhs
+    )
     if m_sel:
         c = _parse_operand(m_sel.group(1), 1)
         w = _parse_int_width(m_sel.group(2))
@@ -374,20 +486,59 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
             raw=clean,
         )
 
-    # 8. zext / sext / trunc (including LLVM 19+ `nneg`, `nuw`, `nsw`)
-    m_cast = re.match(r"^(zext|sext|trunc)\s+(?:(?:nneg|nuw|nsw)\s+)*(i\d+)\s+(.+?)\s+to\s+(i\d+)$", rhs)
+    # 8. zext / sext / trunc / freeze
+    m_freeze = re.match(r"^freeze\s+(i\d+)\s+(.+)$", rhs)
+    if m_freeze:
+        fw = _parse_int_width(m_freeze.group(1))
+        fval = _parse_operand(m_freeze.group(2), fw)
+        return IRInst(
+            result=result,
+            kind="cast_width",
+            width=fw,
+            args=(fval,),
+            extra={"cast_op": "freeze", "src_width": fw, "dst_width": fw},
+            line_no=line_no,
+            raw=clean,
+        )
+
+    m_cast = re.match(
+        r"^(zext|sext|trunc)\s+(?:(?:nneg|nuw|nsw)\s+)*(i\d+)\s+(.+?)\s+to\s+(i\d+)$", rhs
+    )
     if m_cast:
         cname = m_cast.group(1)
         src_w = _parse_int_width(m_cast.group(2))
         val = _parse_operand(m_cast.group(3), src_w)
         dst_w = _parse_int_width(m_cast.group(4))
-        # Fits SimplyTheBest's i1 <-> iN pattern schema directly?
         if cname == "zext" and src_w == 1:
-            return IRInst(result=result, kind="op", width=dst_w, op=Op.ZEXT, args=(val,), line_no=line_no, raw=clean)
+            return IRInst(
+                result=result,
+                kind="op",
+                width=dst_w,
+                op=Op.ZEXT,
+                args=(val,),
+                line_no=line_no,
+                raw=clean,
+            )
         if cname == "sext" and src_w == 1:
-            return IRInst(result=result, kind="op", width=dst_w, op=Op.SEXT, args=(val,), line_no=line_no, raw=clean)
+            return IRInst(
+                result=result,
+                kind="op",
+                width=dst_w,
+                op=Op.SEXT,
+                args=(val,),
+                line_no=line_no,
+                raw=clean,
+            )
         if cname == "trunc" and dst_w == 1:
-            return IRInst(result=result, kind="op", width=1, op=Op.TRUNC, args=(val,), line_no=line_no, raw=clean)
+            return IRInst(
+                result=result,
+                kind="op",
+                width=1,
+                op=Op.TRUNC,
+                args=(val,),
+                line_no=line_no,
+                raw=clean,
+            )
         return IRInst(
             result=result,
             kind="cast_width",
@@ -425,7 +576,11 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
                 result=None,
                 kind="br",
                 args=(cond,),
-                extra={"conditional": True, "true_bb": m_cbr.group(2).strip(), "false_bb": m_cbr.group(3).strip()},
+                extra={
+                    "conditional": True,
+                    "true_bb": m_cbr.group(2).strip(),
+                    "false_bb": m_cbr.group(3).strip(),
+                },
                 line_no=line_no,
                 raw=clean,
             )
@@ -439,35 +594,88 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
                 raw=clean,
             )
 
-    # 11. call (including LLVM intrinsics abs/umin/umax/smin/smax & safety checks)
-    m_call = re.match(r"^(?:tail\s+)?call\s+(?:noundef\s+)?(\S+)\s+@([\w.\-$]+)\s*\((.*)\)", rhs)
+    # 11. switch
+    if rhs.startswith("switch "):
+        m_sw = re.match(
+            r"^switch\s+(i\d+)\s+([^,]+),\s*label\s+%([^\s\[]+)\s*\[(.*)\]$", rhs
+        )
+        if m_sw:
+            sw_w = _parse_int_width(m_sw.group(1))
+            sw_val = _parse_operand(m_sw.group(2), sw_w)
+            def_bb = m_sw.group(3).strip()
+            cases: list[tuple[ConstInt, str]] = []
+            for cm in re.finditer(r"i\d+\s+(-?\d+),\s*label\s+%([\w.\-$]+)", m_sw.group(4)):
+                cases.append((ConstInt(sw_w, int(cm.group(1), 0)), cm.group(2).strip()))
+            return IRInst(
+                result=None,
+                kind="switch",
+                width=sw_w,
+                args=(sw_val,),
+                extra={"default_bb": def_bb, "cases": cases},
+                line_no=line_no,
+                raw=clean,
+            )
+
+    # 12. call (including LLVM intrinsics & safety hooks)
+    m_call = re.match(
+        r"^(?:(?:tail|musttail|notail)\s+)?call\s+(?:(?:noundef|signext|zeroext)\s+)*(\S+)\s+@([\w.\-$]+)\s*\((.*)\)",
+        rhs,
+    )
     if m_call:
         ret_w = _parse_int_width(m_call.group(1))
         callee = m_call.group(2)
         raw_args = m_call.group(3).strip()
         call_args: list[IRValue] = []
         if raw_args:
-            for part in raw_args.split(","):
-                part = part.strip()
-                # Strip attributes like noundef, signext, zeroext, immarg
-                tokens = [t for t in part.split() if t not in ("noundef", "signext", "zeroext", "immarg", "nocapture", "readonly", "nonnull")]
+            ignore_attrs = {
+                "noundef",
+                "signext",
+                "zeroext",
+                "immarg",
+                "nocapture",
+                "readonly",
+                "nonnull",
+                "noalias",
+                "writeonly",
+            }
+            for part in _split_top_level_commas(raw_args):
+                tokens = [t for t in part.split() if t not in ignore_attrs]
                 if len(tokens) >= 2:
                     aw = _parse_int_width(tokens[0])
                     call_args.append(_parse_operand(tokens[-1], aw))
-        # Recognize LLVM integer intrinsics directly as Ops
+
         intrinsic_map = {
             "llvm.umin.": Op.UMIN,
             "llvm.umax.": Op.UMAX,
             "llvm.smin.": Op.SMIN,
             "llvm.smax.": Op.SMAX,
-            "llvm.abs.": Op.ABS,
         }
+        if callee.startswith("llvm.abs.") and ret_w > 0 and len(call_args) >= 1:
+            is_poison_min = (
+                len(call_args) >= 2
+                and isinstance(call_args[1], ConstInt)
+                and call_args[1].value == 1
+            )
+            return IRInst(
+                result=result,
+                kind="op",
+                width=ret_w,
+                op=Op.ABS_NSW if is_poison_min else Op.ABS,
+                args=(call_args[0],),
+                line_no=line_no,
+                raw=clean,
+            )
         for prefix, iop in intrinsic_map.items():
-            if callee.startswith(prefix) and ret_w > 0:
-                if iop is Op.ABS and len(call_args) >= 1:
-                    return IRInst(result=result, kind="op", width=ret_w, op=Op.ABS, args=(call_args[0],), line_no=line_no, raw=clean)
-                if len(call_args) >= 2:
-                    return IRInst(result=result, kind="op", width=ret_w, op=iop, args=(call_args[0], call_args[1]), line_no=line_no, raw=clean)
+            if callee.startswith(prefix) and ret_w > 0 and len(call_args) >= 2:
+                return IRInst(
+                    result=result,
+                    kind="op",
+                    width=ret_w,
+                    op=iop,
+                    args=(call_args[0], call_args[1]),
+                    line_no=line_no,
+                    raw=clean,
+                )
         return IRInst(
             result=result,
             kind="call",
@@ -478,7 +686,7 @@ def _parse_inst(line: str, line_no: int) -> IRInst | None:
             raw=clean,
         )
 
-    # 12. ret
+    # 13. ret
     if rhs.startswith("ret "):
         return IRInst(result=None, kind="ret", line_no=line_no, raw=clean)
 
@@ -494,17 +702,43 @@ def _rebuild_cfg(fn: IRFunction) -> None:
         if not bb.insts:
             continue
         term = bb.insts[-1]
+        targets: list[str] = []
         if term.kind == "br":
             if term.extra.get("conditional"):
-                for tgt in (term.extra["true_bb"], term.extra["false_bb"]):
-                    if tgt in label_to_bb and tgt not in bb.succs:
-                        bb.succs.append(tgt)
-                        label_to_bb[tgt].preds.append(bb.label)
+                targets.extend([term.extra["true_bb"], term.extra["false_bb"]])
             else:
-                tgt = term.extra["target_bb"]
-                if tgt in label_to_bb:
-                    bb.succs.append(tgt)
-                    label_to_bb[tgt].preds.append(bb.label)
+                targets.append(term.extra["target_bb"])
+        elif term.kind == "switch":
+            targets.append(term.extra["default_bb"])
+            for _, c_lbl in term.extra.get("cases", []):
+                targets.append(c_lbl)
+
+        for tgt in targets:
+            if tgt in label_to_bb and tgt not in bb.succs:
+                bb.succs.append(tgt)
+                label_to_bb[tgt].preds.append(bb.label)
+
+
+def _compute_rpo(fn: IRFunction) -> list[IRBlock]:
+    """Return reachable basic blocks from entry in Reverse Post-Order."""
+    if not fn.blocks:
+        return []
+    bb_map = {bb.label: bb for bb in fn.blocks}
+    visited: set[str] = set()
+    post_order: list[IRBlock] = []
+
+    def dfs(lbl: str) -> None:
+        if lbl in visited or lbl not in bb_map:
+            return
+        visited.add(lbl)
+        bb = bb_map[lbl]
+        for s in bb.succs:
+            dfs(s)
+        post_order.append(bb)
+
+    dfs(fn.blocks[0].label)
+    post_order.reverse()
+    return post_order
 
 
 def _substitute_inst(inst: IRInst, subst: dict[str, IRValue]) -> None:
@@ -518,84 +752,290 @@ def _substitute_inst(inst: IRInst, subst: dict[str, IRValue]) -> None:
     inst.args = tuple(rep(a) for a in inst.args)
     if inst.kind == "phi" and "incoming" in inst.extra:
         inst.extra["incoming"] = [(rep(v), lbl) for v, lbl in inst.extra["incoming"]]
+        inst.args = tuple(v for v, _ in inst.extra["incoming"])
+    if inst.kind == "gep" and "outer_indices" in inst.extra:
+        inst.extra["outer_indices"] = tuple(rep(v) for v in inst.extra["outer_indices"])
+
+
+def _is_safe_to_speculate(ins: IRInst) -> bool:
+    """True iff `ins` has no side effects and cannot introduce UB if speculated."""
+    if ins.kind not in _PURE_SPECULATE_KINDS:
+        return False
+    if ins.op in (Op.UDIV, Op.UREM):
+        return (
+            len(ins.args) == 2
+            and isinstance(ins.args[1], ConstInt)
+            and ins.args[1].value != 0
+        )
+    if ins.op in (Op.UDIV_EXACT, Op.SDIV, Op.SDIV_EXACT, Op.SREM):
+        return False
+    if ins.op in (Op.SHL, Op.LSHR, Op.ASHR):
+        return (
+            len(ins.args) == 2
+            and isinstance(ins.args[1], ConstInt)
+            and 0 <= ins.args[1].value < ins.width
+        )
+    return ins.op not in (
+        Op.SHL_NSW,
+        Op.SHL_NUW,
+        Op.SHL_NSW_NUW,
+        Op.LSHR_EXACT,
+        Op.ASHR_EXACT,
+    )
+
+
+def _canonicalize_ir_icmps_and_selects(fn: IRFunction) -> None:
+    """Exact two's-complement normalization of constant ICmps and single-use negated selects.
+
+    1. `icmp ule %x, C` (C < UINT_MAX) -> `icmp ult %x, C + 1` (and signed `sle`/`ugt`/`sgt`).
+    2. `select(icmp_ne(a, b), t, f)` -> `select(icmp_eq(a, b), f, t)` (and `uge`->`ult`, `sge`->`slt`)
+       when the condition SSA value has a single use.
+    """
+    use_counts: dict[str, int] = {}
+    for bb in fn.blocks:
+        for inst in bb.insts:
+            for a in inst.args:
+                if isinstance(a, SSARef):
+                    use_counts[a.name] = use_counts.get(a.name, 0) + 1
+
+    def_map = fn.def_map()
+
+    for bb in fn.blocks:
+        for inst in bb.insts:
+            if inst.kind == "op" and len(inst.args) == 2 and "cmp_width" in inst.extra:
+                cw = int(inst.extra["cmp_width"])
+                if cw <= 0:
+                    continue
+                lhs, rhs = inst.args
+                if isinstance(rhs, ConstInt):
+                    u_c = to_unsigned(rhs.value, cw)
+                    s_c = to_signed(rhs.value, cw)
+                    m = bitmask(cw)
+                    smax = signed_max(cw)
+                    if inst.op is Op.ICMP_ULE and u_c < m:
+                        inst.op = Op.ICMP_ULT
+                        inst.args = (lhs, ConstInt(cw, u_c + 1))
+                    elif inst.op is Op.ICMP_UGT and u_c < m:
+                        inst.op = Op.ICMP_UGE
+                        inst.args = (lhs, ConstInt(cw, u_c + 1))
+                    elif inst.op is Op.ICMP_SLE and s_c < smax:
+                        inst.op = Op.ICMP_SLT
+                        inst.args = (lhs, ConstInt(cw, s_c + 1))
+                    elif inst.op is Op.ICMP_SGT and s_c < smax:
+                        inst.op = Op.ICMP_SGE
+                        inst.args = (lhs, ConstInt(cw, s_c + 1))
+
+    neg_cmp_map: dict[Op, Op] = {
+        Op.ICMP_NE: Op.ICMP_EQ,
+        Op.ICMP_UGE: Op.ICMP_ULT,
+        Op.ICMP_UGT: Op.ICMP_ULE,
+        Op.ICMP_SGE: Op.ICMP_SLT,
+        Op.ICMP_SGT: Op.ICMP_SLE,
+    }
+    for bb in fn.blocks:
+        for inst in bb.insts:
+            if inst.kind == "op" and inst.op is Op.SELECT and len(inst.args) == 3:
+                cond_v, t_v, f_v = inst.args
+                if isinstance(cond_v, SSARef) and use_counts.get(cond_v.name, 0) == 1:
+                    c_inst = def_map.get(cond_v.name)
+                    if c_inst is not None and c_inst.kind == "op" and c_inst.op in neg_cmp_map:
+                        c_inst.op = neg_cmp_map[c_inst.op]
+                        inst.args = (cond_v, f_v, t_v)
 
 
 def promote_ssa_and_selects(fn: IRFunction) -> None:
-    """Promote simple scalar stack allocas to SSA (mem2reg) and lift pure diamond
-    ternaries (e.g. `(x < 16) ? x : 0`) to `select` instructions.
+    """Sound Braun-et-al. (CC 2013) RPO SSA promotion (mem2reg) + pure diamond select lifting.
 
-    This exposes real multi-instruction SSA DAGs and SSA value reuse directly
-    from unoptimized Clang LLVM IR!
+    Properly inserts `phi` nodes at loop headers and multi-predecessor control-flow
+    merges, preserves loop back-edge mutations (eliminating the loop false-negative bug),
+    maps uninitialized scalar loads to `UndefVal`, and removes trivial `phi`s to fixpoint.
     """
     _rebuild_cfg(fn)
+    rpo = _compute_rpo(fn)
+    reachable_labels = {bb.label for bb in rpo}
+    if reachable_labels:
+        fn.blocks = list(rpo)
+        for bb in fn.blocks:
+            for inst in bb.insts:
+                if inst.kind == "phi" and "incoming" in inst.extra:
+                    inst.extra["incoming"] = [
+                        (v, lbl) for v, lbl in inst.extra["incoming"] if lbl in reachable_labels
+                    ]
+                    inst.args = tuple(v for v, _ in inst.extra["incoming"])
+        _rebuild_cfg(fn)
 
-    # 1. Identify promotable scalar allocas (non-array allocas only used as ptr in load/store)
-    scalar_allocas: set[str] = set()
+    # 1. Identify non-escaping, non-volatile promotable scalar/pointer allocas
+    alloca_widths: dict[str, int] = {}
     for bb in fn.blocks:
         for inst in bb.insts:
-            if inst.kind == "alloca" and not inst.extra.get("is_array") and inst.result:
-                scalar_allocas.add(inst.result)
+            if (
+                inst.kind == "alloca"
+                and inst.extra.get("is_promotable")
+                and inst.result is not None
+            ):
+                alloca_widths[inst.result] = int(inst.extra.get("scalar_width", 0))
 
-    # Disqualify allocas whose address escapes (used in call/gep/store-value/other)
     for bb in fn.blocks:
         for inst in bb.insts:
             if inst.kind == "store":
-                if isinstance(inst.args[0], SSARef) and inst.args[0].name in scalar_allocas:
-                    scalar_allocas.discard(inst.args[0].name)
+                # Value being stored escapes; volatile store disqualifies target ptr
+                if isinstance(inst.args[0], SSARef) and inst.args[0].name in alloca_widths:
+                    alloca_widths.pop(inst.args[0].name, None)
+                if (
+                    inst.extra.get("volatile")
+                    and isinstance(inst.args[1], SSARef)
+                    and inst.args[1].name in alloca_widths
+                ):
+                    alloca_widths.pop(inst.args[1].name, None)
             elif inst.kind == "load":
-                pass
+                if (
+                    inst.extra.get("volatile")
+                    and isinstance(inst.args[0], SSARef)
+                    and inst.args[0].name in alloca_widths
+                ):
+                    alloca_widths.pop(inst.args[0].name, None)
             elif inst.kind == "call" and inst.extra.get("callee", "").startswith("llvm.lifetime."):
-                pass
+                continue
             else:
                 for a in inst.args:
-                    if isinstance(a, SSARef) and a.name in scalar_allocas:
-                        scalar_allocas.discard(a.name)
+                    if isinstance(a, SSARef) and a.name in alloca_widths:
+                        alloca_widths.pop(a.name, None)
 
-    # 2. Propagate scalar alloca values across basic blocks (handles straight-line & diamond CFGs)
-    block_out_env: dict[str, dict[str, IRValue]] = {}
-    subst: dict[str, IRValue] = {}
+    if alloca_widths:
+        # 2. Pre-place provisional phi nodes at every block with >= 2 predecessors
+        phi_counter = 0
+        provisional_phis: dict[tuple[str, str], IRInst] = {}
+        for bb in fn.blocks:
+            if len(bb.preds) >= 2:
+                for a_name, a_w in alloca_widths.items():
+                    phi_res = f"%m2r.phi.{phi_counter}"
+                    phi_counter += 1
+                    p_inst = IRInst(
+                        result=phi_res,
+                        kind="phi",
+                        width=a_w,
+                        args=(),
+                        extra={"incoming": []},
+                        line_no=bb.insts[0].line_no if bb.insts else 0,
+                        raw=f"{phi_res} = phi i{a_w}",
+                    )
+                    provisional_phis[(bb.label, a_name)] = p_inst
 
-    for bb in fn.blocks:
-        # Merge predecessor environments: keep entries that agree across all visited preds
-        env: dict[str, IRValue] = {}
-        pred_envs = [block_out_env[p] for p in bb.preds if p in block_out_env]
-        if len(pred_envs) == 1:
-            env = dict(pred_envs[0])
-        elif len(pred_envs) > 1:
-            common_keys = set.intersection(*(set(pe.keys()) for pe in pred_envs))
-            for k in common_keys:
-                vals = [pe[k] for pe in pred_envs]
-                if all(v == vals[0] for v in vals):
-                    env[k] = vals[0]
+        # 3. Walk blocks in RPO, tracking end-of-block definitions for ALL predecessors
+        block_out: dict[str, dict[str, IRValue]] = {}
+        subst: dict[str, IRValue] = {}
 
-        new_insts: list[IRInst] = []
-        for inst in bb.insts:
-            _substitute_inst(inst, subst)
-            if inst.kind == "store" and isinstance(inst.args[1], SSARef) and inst.args[1].name in scalar_allocas:
-                env[inst.args[1].name] = inst.args[0]
-                continue
-            if inst.kind == "load" and isinstance(inst.args[0], SSARef) and inst.args[0].name in scalar_allocas:
-                ptr_name = inst.args[0].name
-                if ptr_name in env and inst.result:
-                    subst[inst.result] = env[ptr_name]
+        for bb in fn.blocks:
+            env: dict[str, IRValue] = {}
+            if len(bb.preds) == 0:
+                for a_name, a_w in alloca_widths.items():
+                    env[a_name] = (
+                        UndefVal(a_w, is_poison=False)
+                        if a_w > 0
+                        else UndefVal(64, is_poison=False)
+                    )
+            elif len(bb.preds) == 1 and bb.preds[0] in block_out:
+                env = dict(block_out[bb.preds[0]])
+            else:
+                for a_name, a_w in alloca_widths.items():
+                    p_inst = provisional_phis[(bb.label, a_name)]
+                    assert p_inst.result is not None
+                    env[a_name] = SSARef(p_inst.result, a_w)
+
+            new_insts: list[IRInst] = []
+            for inst in bb.insts:
+                _substitute_inst(inst, subst)
+                if (
+                    inst.kind == "store"
+                    and isinstance(inst.args[1], SSARef)
+                    and inst.args[1].name in alloca_widths
+                ):
+                    env[inst.args[1].name] = inst.args[0]
                     continue
-            if inst.kind == "alloca" and inst.result in scalar_allocas:
-                continue
-            new_insts.append(inst)
+                if (
+                    inst.kind == "load"
+                    and isinstance(inst.args[0], SSARef)
+                    and inst.args[0].name in alloca_widths
+                ):
+                    ptr_name = inst.args[0].name
+                    if inst.result is not None:
+                        subst[inst.result] = env[ptr_name]
+                    continue
+                if inst.kind == "alloca" and inst.result in alloca_widths:
+                    continue
+                if (
+                    inst.kind == "call"
+                    and inst.extra.get("callee", "").startswith("llvm.lifetime.")
+                    and any(
+                        isinstance(a, SSARef) and a.name in alloca_widths for a in inst.args
+                    )
+                ):
+                    continue
+                new_insts.append(inst)
 
-        bb.insts = new_insts
-        block_out_env[bb.label] = env
+            bb.insts = new_insts
+            block_out[bb.label] = env
 
-    # Apply final substitution pass
-    for bb in fn.blocks:
-        for inst in bb.insts:
-            _substitute_inst(inst, subst)
+        # 4. Wire incoming operands of provisional phis across ALL predecessors (including loop back-edges!)
+        for bb in fn.blocks:
+            if len(bb.preds) >= 2:
+                placed_for_bb: list[IRInst] = []
+                for a_name, a_w in alloca_widths.items():
+                    p_inst = provisional_phis[(bb.label, a_name)]
+                    inc: list[tuple[IRValue, str]] = []
+                    for pred_lbl in bb.preds:
+                        pred_val = block_out.get(pred_lbl, {}).get(
+                            a_name, UndefVal(a_w if a_w > 0 else 64, is_poison=False)
+                        )
+                        inc.append((pred_val, pred_lbl))
+                    p_inst.extra["incoming"] = inc
+                    p_inst.args = tuple(v for v, _ in inc)
+                    placed_for_bb.append(p_inst)
+                bb.insts = placed_for_bb + bb.insts
 
-    # 3. Lift pure diamond ternary CFGs into `select`:
-    #    head: br i1 %c, label %t, label %f
-    #    t: [pure ops], br label %join
-    #    f: [pure ops], br label %join
-    #    join: %r = phi iN [ %vt, %t ], [ %vf, %f ]
+        # 5. Iteratively eliminate trivial phis (Braun et al., CC 2013, Algorithm 2)
+        trivial_changed = True
+        while trivial_changed:
+            trivial_changed = False
+            for bb in fn.blocks:
+                kept_insts: list[IRInst] = []
+                for inst in bb.insts:
+                    _substitute_inst(inst, subst)
+                    if inst.kind == "phi" and inst.result is not None:
+                        self_ref = SSARef(inst.result, inst.width)
+                        unique_non_self: list[IRValue] = []
+                        for v, _ in inst.extra.get("incoming", []):
+                            if v == self_ref:
+                                continue
+                            if v not in unique_non_self:
+                                unique_non_self.append(v)
+                        if len(unique_non_self) == 1:
+                            subst[inst.result] = unique_non_self[0]
+                            trivial_changed = True
+                            continue
+                    kept_insts.append(inst)
+                bb.insts = kept_insts
+
+        # Prune unused synthetic m2r phis so blocks stay minimal
+        used_ssa: set[str] = set()
+        for bb in fn.blocks:
+            for inst in bb.insts:
+                for a in inst.args:
+                    if isinstance(a, SSARef):
+                        used_ssa.add(a.name)
+        for bb in fn.blocks:
+            bb.insts = [
+                inst
+                for inst in bb.insts
+                if not (
+                    inst.kind == "phi"
+                    and inst.result is not None
+                    and inst.result.startswith("%m2r.phi.")
+                    and inst.result not in used_ssa
+                )
+            ]
+
+    # 6. Lift pure diamond ternary CFGs into `select`
     changed = True
     while changed:
         changed = False
@@ -603,7 +1043,11 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
         bb_map = {bb.label: bb for bb in fn.blocks}
 
         for head in list(fn.blocks):
-            if not head.insts or head.insts[-1].kind != "br" or not head.insts[-1].extra.get("conditional"):
+            if (
+                not head.insts
+                or head.insts[-1].kind != "br"
+                or not head.insts[-1].extra.get("conditional")
+            ):
                 continue
             cond = head.insts[-1].args[0]
             t_lbl = head.insts[-1].extra["true_bb"]
@@ -621,41 +1065,13 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
             if join_bb is None or set(join_bb.preds) != {t_lbl, f_lbl}:
                 continue
 
-            # Ensure t_bb and f_bb have no side effects (only pure ops/casts + final br)
-            pure_kinds = {"op", "cast_width"}
             t_body = t_bb.insts[:-1]
             f_body = f_bb.insts[:-1]
-            # Avoid speculating potentially-UB div/rem/shift inside select branches (soundness!)
-            def _is_safe_to_speculate(ins: IRInst) -> bool:
-                if ins.kind not in pure_kinds:
-                    return False
-                if ins.op in (Op.UDIV, Op.UREM):
-                    return (
-                        len(ins.args) == 2
-                        and isinstance(ins.args[1], ConstInt)
-                        and ins.args[1].value != 0
-                    )
-                if ins.op in (Op.UDIV_EXACT, Op.SDIV, Op.SDIV_EXACT, Op.SREM):
-                    return False
-                if ins.op in (Op.SHL, Op.LSHR, Op.ASHR):
-                    return (
-                        len(ins.args) == 2
-                        and isinstance(ins.args[1], ConstInt)
-                        and 0 <= ins.args[1].value < ins.width
-                    )
-                if ins.op in (
-                    Op.SHL_NSW, Op.SHL_NUW, Op.SHL_NSW_NUW,
-                    Op.LSHR_EXACT, Op.ASHR_EXACT,
-                ):
-                    return False
-                return True
-
-            if any(not _is_safe_to_speculate(i) for i in t_body + f_body):
+            if any(not _is_safe_to_speculate(ins) for ins in t_body + f_body):
                 continue
 
-            # Check phis at start of join_bb
-            phis = []
-            rest_join = []
+            phis: list[IRInst] = []
+            rest_join: list[IRInst] = []
             for inst in join_bb.insts:
                 if inst.kind == "phi" and not rest_join:
                     phis.append(inst)
@@ -664,11 +1080,10 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
             if not phis or any(p.width <= 0 for p in phis):
                 continue
 
-            # Merge head + t_body + f_body + select(s) + rest_join
             selects: list[IRInst] = []
             for p in phis:
-                inc = dict((lbl, val) for val, lbl in p.extra["incoming"])
-                if t_lbl not in inc or f_lbl not in inc:
+                inc_by_lbl: dict[str, IRValue] = {lbl: val for val, lbl in p.extra["incoming"]}
+                if t_lbl not in inc_by_lbl or f_lbl not in inc_by_lbl:
                     selects = []
                     break
                 selects.append(
@@ -677,16 +1092,18 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                         kind="op",
                         width=p.width,
                         op=Op.SELECT,
-                        args=(cond, inc[t_lbl], inc[f_lbl]),
+                        args=(cond, inc_by_lbl[t_lbl], inc_by_lbl[f_lbl]),
                         line_no=p.line_no,
-                        raw=f"{p.result} = select i1 {cond}, i{p.width} {inc[t_lbl]}, i{p.width} {inc[f_lbl]}",
+                        raw=(
+                            f"{p.result} = select i1 {cond}, "
+                            f"i{p.width} {inc_by_lbl[t_lbl]}, i{p.width} {inc_by_lbl[f_lbl]}"
+                        ),
                     )
                 )
             if not selects:
                 continue
 
             head.insts = head.insts[:-1] + t_body + f_body + selects + rest_join
-            # Rewrite any phi references to join_lbl -> head.label
             for bb in fn.blocks:
                 for inst in bb.insts:
                     if inst.kind == "phi" and "incoming" in inst.extra:
@@ -694,17 +1111,70 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                             (v, head.label if lbl == join_lbl else lbl)
                             for v, lbl in inst.extra["incoming"]
                         ]
+                        inst.args = tuple(v for v, _ in inst.extra["incoming"])
             fn.blocks = [bb for bb in fn.blocks if bb.label not in (t_lbl, f_lbl, join_lbl)]
             changed = True
             break
 
+    _canonicalize_ir_icmps_and_selects(fn)
     _rebuild_cfg(fn)
+
+
+def _join_multiline_body(lines: list[str], start_idx: int) -> tuple[list[tuple[int, str]], int]:
+    """Read function body lines up to closing `}`, joining multi-line instructions (e.g. `switch [...]`)."""
+    out: list[tuple[int, str]] = []
+    i = start_idx
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        clean = _strip_metadata_and_comments(raw)
+        if clean == "}":
+            return out, i
+        if not clean:
+            i += 1
+            continue
+        line_no = i + 1
+        acc = [clean]
+        balance = (
+            clean.count("[")
+            - clean.count("]")
+            + clean.count("(")
+            - clean.count(")")
+        )
+        while balance > 0 and (i + 1) < n:
+            i += 1
+            nxt = _strip_metadata_and_comments(lines[i])
+            if nxt:
+                acc.append(nxt)
+                balance += (
+                    nxt.count("[")
+                    - nxt.count("]")
+                    + nxt.count("(")
+                    - nxt.count(")")
+                )
+        out.append((line_no, " ".join(acc)))
+        i += 1
+    return out, i
 
 
 def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True) -> IRModule:
     """Parse textual LLVM IR into an IRModule."""
     functions: list[IRFunction] = []
+    struct_arrays: dict[tuple[str, int], int] = {}
     lines = text.splitlines()
+
+    # First pass: collect top-level struct fixed-size array field definitions
+    for raw_line in lines:
+        clean = _strip_metadata_and_comments(raw_line)
+        sm = _STRUCT_DEF_RE.match(clean)
+        if sm:
+            sname = sm.group(1)
+            fields = _split_top_level_commas(sm.group(2))
+            for f_idx, f_ty in enumerate(fields):
+                am = re.match(r"^\[(\d+)\s+x\s+([^\]]+)\]$", f_ty.strip())
+                if am:
+                    struct_arrays[(sname, f_idx)] = int(am.group(1))
+
     i = 0
     while i < len(lines):
         line = lines[i].strip()
@@ -717,12 +1187,18 @@ def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True
             raw_params = m.group(2).strip()
             params: list[tuple[str, int]] = []
             if raw_params:
-                for idx, part in enumerate(raw_params.split(",")):
-                    tokens = [
-                        t
-                        for t in part.strip().split()
-                        if t not in ("noundef", "signext", "zeroext", "nocapture", "readonly", "nonnull", "noalias")
-                    ]
+                ignore_param_attrs = {
+                    "noundef",
+                    "signext",
+                    "zeroext",
+                    "nocapture",
+                    "readonly",
+                    "nonnull",
+                    "noalias",
+                    "writeonly",
+                }
+                for idx, part in enumerate(_split_top_level_commas(raw_params)):
+                    tokens = [t for t in part.strip().split() if t not in ignore_param_attrs]
                     if not tokens:
                         continue
                     pw = _parse_int_width(tokens[0])
@@ -730,18 +1206,16 @@ def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True
                     params.append((pname, pw))
 
             blocks: list[IRBlock] = []
-            entry_label = f"entry"
+            entry_label = "entry"
             cur_bb = IRBlock(label=entry_label)
             blocks.append(cur_bb)
 
-            i += 1
-            while i < len(lines):
-                raw_line = lines[i]
-                stripped = raw_line.strip()
-                if stripped == "}":
-                    break
-                lm = _LABEL_RE.match(stripped)
-                if lm and not stripped.startswith(";"):
+            body_lines, end_idx = _join_multiline_body(lines, i + 1)
+            i = end_idx
+
+            for lno, joined_stmt in body_lines:
+                lm = _LABEL_RE.match(joined_stmt)
+                if lm and not joined_stmt.startswith(";"):
                     lbl = lm.group(1)
                     if cur_bb.label == entry_label and not cur_bb.insts:
                         cur_bb.label = lbl
@@ -749,10 +1223,9 @@ def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True
                         cur_bb = IRBlock(label=lbl)
                         blocks.append(cur_bb)
                 else:
-                    inst = _parse_inst(stripped, i + 1)
+                    inst = _parse_inst(joined_stmt, lno, struct_arrays)
                     if inst is not None:
                         cur_bb.insts.append(inst)
-                i += 1
 
             fn = IRFunction(name=fn_name, params=params, blocks=blocks, source_file=source_file)
             if promote:
@@ -762,19 +1235,39 @@ def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True
             functions.append(fn)
         i += 1
 
-    return IRModule(functions=functions, source_file=source_file)
+    return IRModule(functions=functions, source_file=source_file, struct_array_fields=struct_arrays)
 
 
-def compile_c_to_ir(c_path: str | Path, opt_level: str = "unopt") -> IRModule:
-    """Compile a C source file to LLVM IR via clang and parse into IRModule."""
+def compile_c_to_ir(
+    c_path: str | Path,
+    opt_level: str = "unopt",
+    wrapv: bool = True,
+) -> IRModule:
+    """Compile a C source file to LLVM IR via clang and parse into IRModule.
+
+    Uses `-fwrapv` by default so signed C arithmetic models real two's-complement
+    hardware execution rather than silently assuming `nsw` UB never occurs.
+    """
     clang = shutil.which("clang")
     if clang is None:
         raise RuntimeError("clang not found in PATH; install clang or pass .ll LLVM IR files")
     c_path = Path(c_path)
+    extra_flags = ["-fwrapv"] if wrapv else []
     if opt_level == "unopt":
-        cmd = [clang, "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes", "-o", "-", str(c_path)]
+        cmd = [
+            clang,
+            "-S",
+            "-emit-llvm",
+            *extra_flags,
+            "-O1",
+            "-Xclang",
+            "-disable-llvm-passes",
+            "-o",
+            "-",
+            str(c_path),
+        ]
     else:
-        cmd = [clang, "-S", "-emit-llvm", f"-{opt_level}", "-o", "-", str(c_path)]
+        cmd = [clang, "-S", "-emit-llvm", *extra_flags, f"-{opt_level}", "-o", "-", str(c_path)]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"clang failed on {c_path}:\n{proc.stderr}")

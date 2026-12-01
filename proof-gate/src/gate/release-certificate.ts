@@ -26,6 +26,7 @@ export function emitVerifiedReleaseCertificate<T, R, B, C>(
   return {
     schema: "fistful.gdp-release-certificate.v1",
     generatedAt: new Date().toISOString(),
+    tablesSha256: tables.value.sha256,
     proofs: {
       smtSoundness: proofs.smtSoundness.kind,
       completeness: proofs.completeness.kind,
@@ -35,8 +36,10 @@ export function emitVerifiedReleaseCertificate<T, R, B, C>(
     summary: {
       tables: tables.value.totalTables,
       rows: tables.value.totalRows,
+      parametricRules: tables.value.totalParametricRules,
       completenessWidth: completeness.value.width,
       completenessEntries: completeness.value.entriesChecked,
+      completenessEvaluations: completeness.value.totalConcreteEvaluations,
       safeChecksProven: report.value.deployedSafe,
       falsePositivesEliminated: report.value.eliminatedFalsePositives,
       realBugsCaught: bugs.value.deployedAlarms,

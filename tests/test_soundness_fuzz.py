@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import random
 
+from fistful.audit import IndependentSoundnessAuditor
 from fistful.base_transformers import eval_base_op
 from fistful.domains import (
     DomainKind,
+    DomainVal,
     KnownBits,
     SConstRange,
     UConstRange,
-    bitmask,
-    to_signed,
 )
-from fistful.ir import NodeType, Op, PatternBuilder, eval_concrete_op, eval_concrete_pattern, op_arg_types, op_result_type
+from fistful.ir import NodeType, Op, PatternBuilder, eval_concrete_op, eval_concrete_pattern, op_arg_types
 from fistful.smt import SMTSynthesizer
 
 
-def _random_domain_val(rng: random.Random, domain: DomainKind, width: int):
+def _random_domain_val(rng: random.Random, domain: DomainKind, width: int) -> DomainVal:
     vals = [v for v in range(1 << width) if rng.random() < 0.45]
     if not vals:
         vals = [rng.randrange(1 << width)]
@@ -41,13 +41,12 @@ def test_fuzz_all_base_transformers_sound_4bit() -> None:
                     for ty in arg_tys
                 )
                 abs_out = eval_base_op(op, domain, w, abs_args)
-                # Sample concrete inputs from γ(abs_args) and assert every defined output ∈ γ(abs_out)
                 concs = [a.concretize() for a in abs_args]
                 for _sample in range(12):
                     c_in = tuple(rng.choice(cs) for cs in concs)
                     c_out = eval_concrete_op(op, c_in, w)
                     if c_out is None:
-                        continue  # Poison / UB execution
+                        continue
                     assert abs_out.contains(c_out), (
                         f"SOUNDNESS BUG in base transformer {domain.display_name}::{op.value}: "
                         f"abs_in={abs_args} -> abs_out={abs_out}, "
@@ -55,27 +54,26 @@ def test_fuzz_all_base_transformers_sound_4bit() -> None:
                     )
 
 
-def test_fuzz_smt_synthesizer_sound_and_exact_4bit() -> None:
-    """Verify Bitwuzla SMT synthesis matches exact brute-force α(f~(γ(A))) on composite patterns."""
+def test_fuzz_smt_synthesizer_and_independent_auditor_exact_4bit() -> None:
+    """Verify Bitwuzla synthesis & 2w-bit LangRef auditor match brute-force α(f~(γ(A)))."""
     synth = SMTSynthesizer()
+    auditor = IndependentSoundnessAuditor()
     rng = random.Random(1337)
     w = 4
 
-    # Build several interesting composite patterns with SSA reuse
     patterns = []
-    # 1. sub_nsw(x, srem(x, y))
     pb = PatternBuilder()
     x, y = pb.var("x"), pb.var("y")
     patterns.append(pb.build(pb.op(Op.SUB_NSW, x, pb.op(Op.SREM, x, y))))
-    # 2. and(x, sub(x, y))
+
     pb = PatternBuilder()
     x, y = pb.var("x"), pb.var("y")
     patterns.append(pb.build(pb.op(Op.AND, x, pb.op(Op.SUB, x, y))))
-    # 3. select(icmp_ult(x, y), x, z)
+
     pb = PatternBuilder()
     x, y, z = pb.var("x"), pb.var("y"), pb.var("z")
     patterns.append(pb.build(pb.op(Op.SELECT, pb.op(Op.ICMP_ULT, x, y), x, z)))
-    # 4. xor(x, and(x, y))
+
     pb = PatternBuilder()
     x, y = pb.var("x"), pb.var("y")
     patterns.append(pb.build(pb.op(Op.XOR, x, pb.op(Op.AND, x, y))))
@@ -86,13 +84,14 @@ def test_fuzz_smt_synthesizer_sound_and_exact_4bit() -> None:
                 abs_in = tuple(_random_domain_val(rng, domain, w) for _ in pat.inputs)
                 res = synth.synthesize_best(pat, domain, w, abs_in)
                 assert not res.timed_out
-                # Brute-force exact f#_best(abs_in) on 4-bit!
                 concs = [a.concretize() for a in abs_in]
                 exact_outs: set[int] = set()
                 if len(pat.inputs) == 2:
                     for c0 in concs[0]:
                         for c1 in concs[1]:
-                            v = eval_concrete_pattern(pat, {pat.inputs[0].name: c0, pat.inputs[1].name: c1}, w)
+                            v = eval_concrete_pattern(
+                                pat, {pat.inputs[0].name: c0, pat.inputs[1].name: c1}, w
+                            )
                             if v is not None:
                                 exact_outs.add(v)
                 else:
@@ -101,11 +100,16 @@ def test_fuzz_smt_synthesizer_sound_and_exact_4bit() -> None:
                             for c2 in concs[2]:
                                 v = eval_concrete_pattern(
                                     pat,
-                                    {pat.inputs[0].name: c0, pat.inputs[1].name: c1, pat.inputs[2].name: c2},
+                                    {
+                                        pat.inputs[0].name: c0,
+                                        pat.inputs[1].name: c1,
+                                        pat.inputs[2].name: c2,
+                                    },
                                     w,
                                 )
                                 if v is not None:
                                     exact_outs.add(v)
+                expected: DomainVal
                 if domain is DomainKind.KNOWN_BITS:
                     expected = KnownBits.from_concrete_set(w, exact_outs)
                 elif domain is DomainKind.UCONST_RANGE:
@@ -117,3 +121,4 @@ def test_fuzz_smt_synthesizer_sound_and_exact_4bit() -> None:
                     f"SMT={res.output} vs brute-force={expected}"
                 )
                 assert synth.verify_entry_sound(pat, w, abs_in, res.output)
+                assert auditor.verify_table_entry(pat, w, abs_in, res.output)

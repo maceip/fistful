@@ -5,14 +5,17 @@ Implements:
   - Figure 3 & Definition 3.11 (Multi-pattern lookup-table deployment with effective depth)
   - Section 4.1 (Backward SSA DAG pattern slicing with SSA reuse preservation)
   - Section 4.3 (Abstract input profiling hook for reduced canonical patterns)
-  - 6 static analysis safety checkers: div-by-zero, shift-ub, buffer-oob,
-    alignment, integer-overflow, and assert-violation.
+  - Worklist fixpoint CFG reachability & per-edge relational/bitmask branch refinement
+  - Predecessor-edge `phi` evaluation and pointer-offset GEP bounds tracking
+  - 7 static analysis rule IDs: div-by-zero, shift-ub, buffer-oob,
+    alignment, integer-overflow, signed-nonneg, and assert-violation.
 """
 
 from __future__ import annotations
 
-import time
+from collections import deque
 from dataclasses import dataclass, field
+import time
 from typing import Any
 
 from .base_transformers import eval_base_op
@@ -26,6 +29,9 @@ from .domains import (
     bitmask,
     domain_bottom,
     domain_constant,
+    domain_join,
+    domain_leq,
+    domain_meet,
     domain_top,
     signed_max,
     signed_min,
@@ -40,22 +46,25 @@ from .ir import (
     Pattern,
     PatternBuilder,
     canonicalize_pattern,
-    op_result_type,
 )
-from .llvm_parser import ConstInt, IRBlock, IRFunction, IRInst, IRModule, IRValue, SSARef
+from .llvm_parser import ConstInt, IRFunction, IRInst, IRModule, IRValue, SSARef, UndefVal
 from .tables import TableLibrary
 
 
 @dataclass(frozen=True)
 class SafetyFinding:
-    rule_id: str  # div-by-zero | shift-ub | buffer-oob | alignment | overflow | assert-violation
-    status: str   # safe | alarm | unreachable
+    rule_id: str
+    status: str  # safe | alarm | unreachable
     source_file: str
     function: str
     line_no: int
     message: str
     expression: str
     abstract_value: str
+
+    def alarm_key(self) -> str:
+        """Stable location + obligation identity for alarm-set inclusion checks."""
+        return f"{self.function}:{self.line_no}:{self.rule_id}:{self.expression}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,15 +76,20 @@ class SafetyFinding:
             "message": self.message,
             "expression": self.expression,
             "abstract_value": self.abstract_value,
+            "alarm_key": self.alarm_key(),
         }
 
 
 @dataclass
 class AnalysisMetrics:
     total_queries: dict[str, int] = field(default_factory=lambda: {d.value: 0 for d in DomainKind})
-    improved_queries: dict[str, int] = field(default_factory=lambda: {d.value: 0 for d in DomainKind})
+    improved_queries: dict[str, int] = field(
+        default_factory=lambda: {d.value: 0 for d in DomainKind}
+    )
     bits_added: dict[str, float] = field(default_factory=lambda: {d.value: 0.0 for d in DomainKind})
-    baseline_bits: dict[str, float] = field(default_factory=lambda: {d.value: 0.0 for d in DomainKind})
+    baseline_bits: dict[str, float] = field(
+        default_factory=lambda: {d.value: 0.0 for d in DomainKind}
+    )
     elapsed_ms: float = 0.0
     pattern_hits: dict[str, int] = field(default_factory=dict)
 
@@ -104,6 +118,10 @@ class AnalysisReport:
         return [f for f in self.findings if f.status == "safe"]
 
     @property
+    def unreachable_checks(self) -> list[SafetyFinding]:
+        return [f for f in self.findings if f.status == "unreachable"]
+
+    @property
     def total_checks(self) -> int:
         return len(self.findings)
 
@@ -112,6 +130,7 @@ class AnalysisReport:
             "total_checks": self.total_checks,
             "safe": len(self.safe_checks),
             "alarms": len(self.alarms),
+            "unreachable": len(self.unreachable_checks),
             "metrics": self.metrics.to_dict(),
             "findings": [f.to_dict() for f in self.findings],
         }
@@ -121,11 +140,9 @@ class PatternMiner:
     """Pass 1 hook (Section 4.1): records backward SSA DAGs seen during analysis queries."""
 
     def __init__(self) -> None:
-        # domain -> width -> canonical_key -> (Pattern, total_count)
         self.patterns: dict[DomainKind, dict[int, dict[str, tuple[Pattern, int]]]] = {
             dk: {} for dk in DomainKind
         }
-        # Track patterns mined specifically at unresolved safety alarms
         self.alarm_patterns: dict[DomainKind, dict[int, set[str]]] = {
             dk: {} for dk in DomainKind
         }
@@ -149,9 +166,7 @@ class InputProfiler:
     """Pass 2 hook (Section 4.3): deploys stub transformers to collect observed S_pat."""
 
     def __init__(self, patterns: dict[tuple[DomainKind, int], list[Pattern]]) -> None:
-        # Index candidate patterns by (domain, width, root_op)
         self._by_root: dict[tuple[DomainKind, int, Op], list[Pattern]] = {}
-        # Observed abstract inputs: (domain, width, canon_key) -> {input_tuple: freq}
         self.observed: dict[tuple[DomainKind, int, str], dict[tuple[DomainVal, ...], int]] = {}
         self.pattern_by_key: dict[tuple[DomainKind, int, str], Pattern] = {}
 
@@ -199,17 +214,13 @@ def slice_ssa_dag(
     budget: int,
     target_width: int,
 ) -> Pattern | None:
-    """Slice backward SSA DAG rooted at `root_inst` within `budget` (Section 4.1).
-
-    Preserves SSA value sharing (assigning one node/input per LLVM SSA value)
-    and stops at constants, unsupported ops, width changes, or depth budget.
-    """
+    """Slice backward SSA DAG rooted at `root_inst` within `budget` (Section 4.1)."""
     if root_inst.kind != "op" or root_inst.op is None or target_width <= 0:
         return None
 
     pb = PatternBuilder()
     ssa_to_ref: dict[str, str] = {}
-    const_counter = 0
+    leaf_counter = 0
 
     def is_compatible(inst: IRInst) -> bool:
         if inst.kind != "op" or inst.op is None:
@@ -217,19 +228,14 @@ def slice_ssa_dag(
         pw = _inst_pattern_width(inst)
         if pw != target_width:
             return False
-        # Verify operand types match {i1, iN}
-        for a in inst.args:
-            if a.width not in (1, target_width):
-                return False
-        return True
+        return all(a.width in (1, target_width) for a in inst.args)
 
     def expand_val(val: IRValue, rem: int, visiting: set[str]) -> str:
-        nonlocal const_counter
+        nonlocal leaf_counter
         ty = NodeType.BOOL if val.width == 1 else NodeType.INT
-        if isinstance(val, ConstInt):
-            # Constants become pattern leaf inputs (abstracted as singleton constants during profiling!)
-            cname = f"c{const_counter}"
-            const_counter += 1
+        if isinstance(val, (ConstInt, UndefVal)):
+            cname = f"c{leaf_counter}"
+            leaf_counter += 1
             return pb.var(cname, ty)
 
         if val.name in ssa_to_ref:
@@ -264,18 +270,16 @@ def match_ir_pattern(
     def_map: dict[str, IRInst],
     target_width: int,
 ) -> dict[str, IRValue] | None:
-    """Match a Pattern directly against an LLVM IR instruction rooted at `root_inst`.
-
-    Returns substitution mapping each pattern input name -> concrete IRValue (SSARef or ConstInt),
-    enforcing SSA identity whenever a pattern variable appears multiple times!
-    """
+    """Match a Pattern directly against an LLVM IR instruction rooted at `root_inst`."""
     p_nmap = pat.node_map
     p_imap = pat.input_map
 
     def val_matches_type(val: IRValue, ty: NodeType) -> bool:
         return val.width == (1 if ty is NodeType.BOOL else target_width)
 
-    def unify_inst(p_node_id: str, inst: IRInst, subst: dict[str, IRValue]) -> list[dict[str, IRValue]]:
+    def unify_inst(
+        p_node_id: str, inst: IRInst, subst: dict[str, IRValue]
+    ) -> list[dict[str, IRValue]]:
         if inst.kind != "op" or inst.op is None:
             return []
         if _inst_pattern_width(inst) != target_width:
@@ -293,7 +297,7 @@ def match_ir_pattern(
         out: list[dict[str, IRValue]] = []
         for ir_args in alignments:
             states = [subst]
-            for pa, ia in zip(pn.args, ir_args):
+            for pa, ia in zip(pn.args, ir_args, strict=True):
                 next_states: list[dict[str, IRValue]] = []
                 for st in states:
                     next_states.extend(unify_ref(pa, ia, st))
@@ -303,7 +307,9 @@ def match_ir_pattern(
             out.extend(states)
         return out
 
-    def unify_ref(p_ref: str, ir_val: IRValue, subst: dict[str, IRValue]) -> list[dict[str, IRValue]]:
+    def unify_ref(
+        p_ref: str, ir_val: IRValue, subst: dict[str, IRValue]
+    ) -> list[dict[str, IRValue]]:
         if p_ref in p_imap:
             if not val_matches_type(ir_val, p_imap[p_ref].ty):
                 return []
@@ -331,7 +337,9 @@ def _cast_domain_width(
     src_w: int,
     dst_w: int,
 ) -> DomainVal:
-    """Sound width-changing cast (zext/sext/trunc) for KnownBits, UConstRange, SConstRange."""
+    """Sound width-changing cast (zext/sext/trunc/freeze) across domains."""
+    if cast_op == "freeze":
+        return val
     if val.is_bottom:
         if isinstance(val, KnownBits):
             return KnownBits.bottom(dst_w)
@@ -387,105 +395,166 @@ def _cast_domain_width(
             return SConstRange.top(dst_w)
 
     return domain_top(
-        DomainKind.KNOWN_BITS if isinstance(val, KnownBits) else (
-            DomainKind.UCONST_RANGE if isinstance(val, UConstRange) else DomainKind.SCONST_RANGE
-        ),
+        DomainKind.KNOWN_BITS
+        if isinstance(val, KnownBits)
+        else (DomainKind.UCONST_RANGE if isinstance(val, UConstRange) else DomainKind.SCONST_RANGE),
         dst_w,
     )
 
 
-def _refine_branch_predicate(
-    cond_inst: IRInst,
-    take_true: bool,
-) -> tuple[str, ReducedProduct] | None:
-    """Extract sound single-variable refinement from `icmp pred %x, const` on branch edge."""
-    if cond_inst.kind != "op" or cond_inst.op is None:
-        return None
-    op = cond_inst.op
-    if len(cond_inst.args) != 2:
-        return None
-    lhs, rhs = cond_inst.args
-    w = int(cond_inst.extra.get("cmp_width", lhs.width))
-    if w <= 0:
-        return None
+_ICMP_FLIP_BOTH: dict[Op, Op] = {
+    Op.ICMP_EQ: Op.ICMP_EQ,
+    Op.ICMP_NE: Op.ICMP_NE,
+    Op.ICMP_ULT: Op.ICMP_UGT,
+    Op.ICMP_ULE: Op.ICMP_UGE,
+    Op.ICMP_UGT: Op.ICMP_ULT,
+    Op.ICMP_UGE: Op.ICMP_ULE,
+    Op.ICMP_SLT: Op.ICMP_SGT,
+    Op.ICMP_SLE: Op.ICMP_SGE,
+    Op.ICMP_SGT: Op.ICMP_SLT,
+    Op.ICMP_SGE: Op.ICMP_SLE,
+}
 
-    # Normalize so SSA var is on LHS and ConstInt is on RHS
-    if isinstance(lhs, ConstInt) and isinstance(rhs, SSARef):
-        flip_map = {
-            Op.ICMP_EQ: Op.ICMP_EQ,
-            Op.ICMP_NE: Op.ICMP_NE,
-            Op.ICMP_ULT: Op.ICMP_UGT,
-            Op.ICMP_ULE: Op.ICMP_UGE,
-            Op.ICMP_UGT: Op.ICMP_ULT,
-            Op.ICMP_UGE: Op.ICMP_ULE,
-            Op.ICMP_SLT: Op.ICMP_SGT,
-            Op.ICMP_SLE: Op.ICMP_SGE,
-            Op.ICMP_SGT: Op.ICMP_SLT,
-            Op.ICMP_SGE: Op.ICMP_SLE,
-        }
-        if op not in flip_map:
-            return None
-        op = flip_map[op]
-        lhs, rhs = rhs, lhs
+_ICMP_NEGATE: dict[Op, Op] = {
+    Op.ICMP_EQ: Op.ICMP_NE,
+    Op.ICMP_NE: Op.ICMP_EQ,
+    Op.ICMP_ULT: Op.ICMP_UGE,
+    Op.ICMP_ULE: Op.ICMP_UGT,
+    Op.ICMP_UGT: Op.ICMP_ULE,
+    Op.ICMP_UGE: Op.ICMP_ULT,
+    Op.ICMP_SLT: Op.ICMP_SGE,
+    Op.ICMP_SLE: Op.ICMP_SGT,
+    Op.ICMP_SGT: Op.ICMP_SLE,
+    Op.ICMP_SGE: Op.ICMP_SLT,
+}
 
-    if not (isinstance(lhs, SSARef) and isinstance(rhs, ConstInt)):
-        return None
 
-    if not take_true:
-        neg_map = {
-            Op.ICMP_EQ: Op.ICMP_NE,
-            Op.ICMP_NE: Op.ICMP_EQ,
-            Op.ICMP_ULT: Op.ICMP_UGE,
-            Op.ICMP_ULE: Op.ICMP_UGT,
-            Op.ICMP_UGT: Op.ICMP_ULE,
-            Op.ICMP_UGE: Op.ICMP_ULT,
-            Op.ICMP_SLT: Op.ICMP_SGE,
-            Op.ICMP_SLE: Op.ICMP_SGT,
-            Op.ICMP_SGT: Op.ICMP_SLE,
-            Op.ICMP_SGE: Op.ICMP_SLT,
-        }
-        if op not in neg_map:
-            return None
-        op = neg_map[op]
+def _refine_var_by_rhs_product(
+    op: Op,
+    w: int,
+    rhs_prod: ReducedProduct,
+) -> ReducedProduct | None:
+    """Refine LHS variable `x` given `op(x, y)` holds and `y ∈ rhs_prod`."""
+    if rhs_prod.is_bottom:
+        return ReducedProduct.bottom(w)
 
-    c_u = to_unsigned(rhs.value, w)
-    c_s = to_signed(rhs.value, w)
     m = bitmask(w)
     smin = signed_min(w)
     smax = signed_max(w)
-
     kb = KnownBits.top(w)
     ucr = UConstRange.top(w)
     scr = SConstRange.top(w)
 
     if op is Op.ICMP_EQ:
-        return lhs.name, ReducedProduct.constant(w, c_u)
+        return rhs_prod
     if op is Op.ICMP_NE:
-        if c_u == 0:
-            ucr = UConstRange(w, 1, m)
-        elif c_u == m:
-            ucr = UConstRange(w, 0, m - 1)
-        return lhs.name, ReducedProduct(kb, ucr, scr).reduce()
+        if rhs_prod.ucr.is_constant:
+            c_u = rhs_prod.ucr.lo
+            if c_u == 0:
+                ucr = UConstRange(w, 1, m)
+            elif c_u == m:
+                ucr = UConstRange(w, 0, m - 1)
+        if rhs_prod.scr.is_constant:
+            c_s = rhs_prod.scr.lo
+            if c_s == smin:
+                scr = SConstRange(w, smin + 1, smax)
+            elif c_s == smax:
+                scr = SConstRange(w, smin, smax - 1)
+        return ReducedProduct(kb, ucr, scr).reduce()
+
     if op is Op.ICMP_ULT:
-        ucr = UConstRange.bottom(w) if c_u == 0 else UConstRange(w, 0, c_u - 1)
+        # x < y <= rhs.ucr.hi  =>  x <= rhs.ucr.hi - 1
+        ucr = UConstRange.bottom(w) if rhs_prod.ucr.hi == 0 else UConstRange(w, 0, rhs_prod.ucr.hi - 1)
     elif op is Op.ICMP_ULE:
-        ucr = UConstRange(w, 0, c_u)
+        ucr = UConstRange(w, 0, rhs_prod.ucr.hi)
     elif op is Op.ICMP_UGT:
-        ucr = UConstRange.bottom(w) if c_u == m else UConstRange(w, c_u + 1, m)
+        # x > y >= rhs.ucr.lo  =>  x >= rhs.ucr.lo + 1
+        ucr = UConstRange.bottom(w) if rhs_prod.ucr.lo == m else UConstRange(w, rhs_prod.ucr.lo + 1, m)
     elif op is Op.ICMP_UGE:
-        ucr = UConstRange(w, c_u, m)
+        ucr = UConstRange(w, rhs_prod.ucr.lo, m)
     elif op is Op.ICMP_SLT:
-        scr = SConstRange.bottom(w) if c_s == smin else SConstRange(w, smin, c_s - 1)
+        scr = (
+            SConstRange.bottom(w)
+            if rhs_prod.scr.hi == smin
+            else SConstRange(w, smin, rhs_prod.scr.hi - 1)
+        )
     elif op is Op.ICMP_SLE:
-        scr = SConstRange(w, smin, c_s)
+        scr = SConstRange(w, smin, rhs_prod.scr.hi)
     elif op is Op.ICMP_SGT:
-        scr = SConstRange.bottom(w) if c_s == smax else SConstRange(w, c_s + 1, smax)
+        scr = (
+            SConstRange.bottom(w)
+            if rhs_prod.scr.lo == smax
+            else SConstRange(w, rhs_prod.scr.lo + 1, smax)
+        )
     elif op is Op.ICMP_SGE:
-        scr = SConstRange(w, c_s, smax)
+        scr = SConstRange(w, rhs_prod.scr.lo, smax)
     else:
         return None
 
-    return lhs.name, ReducedProduct(kb, ucr, scr).reduce()
+    return ReducedProduct(kb, ucr, scr).reduce()
+
+
+RelFact = tuple[str, Op, str]
+
+
+@dataclass
+class CFGFacts:
+    reachable_blocks: set[str]
+    block_in: dict[str, dict[str, ReducedProduct]]
+    edge_facts: dict[tuple[str, str], dict[str, ReducedProduct]]
+    block_rel: dict[str, set[RelFact]] = field(default_factory=dict)
+
+
+def _has_strict_unsigned_lt(
+    idx_v: IRValue,
+    lim_v: IRValue,
+    idx_prod: ReducedProduct,
+    rels: set[RelFact],
+    def_map: dict[str, IRInst],
+) -> bool:
+    """Check whether dominating CFG relational facts prove `idx_v <u lim_v`."""
+    if not rels or not isinstance(idx_v, SSARef) or not isinstance(lim_v, SSARef):
+        return False
+
+    candidate_pairs: list[tuple[str, str]] = [(idx_v.name, lim_v.name)]
+    i_inst = def_map.get(idx_v.name)
+    l_inst = def_map.get(lim_v.name)
+    if (
+        i_inst is not None
+        and l_inst is not None
+        and i_inst.kind == "cast_width"
+        and l_inst.kind == "cast_width"
+        and i_inst.extra.get("cast_op") == "zext"
+        and l_inst.extra.get("cast_op") == "zext"
+        and i_inst.args
+        and l_inst.args
+        and isinstance(i_inst.args[0], SSARef)
+        and isinstance(l_inst.args[0], SSARef)
+        and i_inst.args[0].width == l_inst.args[0].width
+    ):
+        candidate_pairs.append((i_inst.args[0].name, l_inst.args[0].name))
+
+    nonneg = idx_prod.scr.lo >= 0 or idx_prod.kb.is_non_negative
+    for lhs_n, rhs_n in candidate_pairs:
+        if (lhs_n, Op.ICMP_ULT, rhs_n) in rels:
+            return True
+        if nonneg and (lhs_n, Op.ICMP_SLT, rhs_n) in rels:
+            return True
+        for a, r1, mid in rels:
+            if a != lhs_n:
+                continue
+            if r1 is Op.ICMP_ULT and (
+                (mid, Op.ICMP_ULT, rhs_n) in rels
+                or (mid, Op.ICMP_ULE, rhs_n) in rels
+                or (mid, Op.ICMP_EQ, rhs_n) in rels
+            ):
+                return True
+            if r1 in (Op.ICMP_ULE, Op.ICMP_EQ) and (mid, Op.ICMP_ULT, rhs_n) in rels:
+                return True
+    return False
+
+
+CacheKey = tuple[str, str, DomainKind, int]
 
 
 class StaticAnalyzer:
@@ -505,61 +574,401 @@ class StaticAnalyzer:
         self.max_depth = max_depth
         self.use_reduced_product = use_reduced_product
 
-    def _compute_block_facts(self, fn: IRFunction) -> dict[str, dict[str, ReducedProduct]]:
-        """Forward path-sensitive branch-condition refinement across CFG blocks."""
-        def_map = fn.def_map()
-        in_facts: dict[str, dict[str, ReducedProduct]] = {}
+    def _extract_branch_relations(
+        self,
+        cond_val: IRValue,
+        take_true: bool,
+        def_map: dict[str, IRInst],
+        depth: int = 0,
+    ) -> set[RelFact]:
+        """Extract exact SSA relational predicates `(lhs, icmp_op, rhs)` implied by a branch."""
+        if depth > 4 or not isinstance(cond_val, SSARef):
+            return set()
+        cond_inst = def_map.get(cond_val.name)
+        if cond_inst is None or cond_inst.kind != "op" or cond_inst.op is None:
+            return set()
+
+        if cond_inst.width == 1 and cond_inst.op is Op.AND and take_true and len(cond_inst.args) == 2:
+            return self._extract_branch_relations(
+                cond_inst.args[0], True, def_map, depth + 1
+            ) | self._extract_branch_relations(cond_inst.args[1], True, def_map, depth + 1)
+
+        if (
+            cond_inst.width == 1
+            and cond_inst.op is Op.OR
+            and (not take_true)
+            and len(cond_inst.args) == 2
+        ):
+            return self._extract_branch_relations(
+                cond_inst.args[0], False, def_map, depth + 1
+            ) | self._extract_branch_relations(cond_inst.args[1], False, def_map, depth + 1)
+
+        if cond_inst.width == 1 and cond_inst.op is Op.SELECT and len(cond_inst.args) == 3:
+            c0, c_true, c_false = cond_inst.args
+            if take_true and isinstance(c_false, ConstInt) and (c_false.value & 1) == 0:
+                return self._extract_branch_relations(
+                    c0, True, def_map, depth + 1
+                ) | self._extract_branch_relations(c_true, True, def_map, depth + 1)
+            if (not take_true) and isinstance(c_true, ConstInt) and (c_true.value & 1) == 1:
+                return self._extract_branch_relations(
+                    c0, False, def_map, depth + 1
+                ) | self._extract_branch_relations(c_false, False, def_map, depth + 1)
+
+        if len(cond_inst.args) != 2 or cond_inst.op not in _ICMP_NEGATE:
+            return set()
+
+        op = cond_inst.op if take_true else _ICMP_NEGATE[cond_inst.op]
+        lhs, rhs = cond_inst.args
+        if isinstance(lhs, SSARef) and isinstance(rhs, SSARef) and lhs.width == rhs.width:
+            return {(lhs.name, op, rhs.name), (rhs.name, _ICMP_FLIP_BOTH[op], lhs.name)}
+        return set()
+
+    def _extract_branch_refinements(
+        self,
+        cond_val: IRValue,
+        take_true: bool,
+        def_map: dict[str, IRInst],
+        cur_facts: dict[str, ReducedProduct],
+        ctx_id: str,
+        depth: int = 0,
+    ) -> dict[str, ReducedProduct]:
+        """Extract sound multi-variable refinements from branch conditions:
+          - `icmp pred %x, C` (constant comparisons)
+          - `icmp pred %x, %y` (relational two-variable comparisons)
+          - `icmp eq/ne (and %x, C_mask), C_val` (bitwise alignment/flag guards)
+          - `and i1` / `or i1` / poison-safe `select i1` (conjunctive / De Morgan branch guards)
+        """
+        if depth > 4 or not isinstance(cond_val, SSARef):
+            return {}
+        cond_inst = def_map.get(cond_val.name)
+        if cond_inst is None or cond_inst.kind != "op" or cond_inst.op is None:
+            return {}
+
+        # Boolean conjunction / disjunction over i1 conditions (including poison-safe `select i1`)
+        if cond_inst.width == 1 and cond_inst.op is Op.AND and take_true and len(cond_inst.args) == 2:
+            r1 = self._extract_branch_refinements(
+                cond_inst.args[0], True, def_map, cur_facts, ctx_id, depth + 1
+            )
+            r2 = self._extract_branch_refinements(
+                cond_inst.args[1], True, def_map, cur_facts, ctx_id, depth + 1
+            )
+            out = dict(r1)
+            for k, v in r2.items():
+                out[k] = out[k].meet(v) if k in out else v
+            return out
+
+        if cond_inst.width == 1 and cond_inst.op is Op.OR and (not take_true) and len(cond_inst.args) == 2:
+            r1 = self._extract_branch_refinements(
+                cond_inst.args[0], False, def_map, cur_facts, ctx_id, depth + 1
+            )
+            r2 = self._extract_branch_refinements(
+                cond_inst.args[1], False, def_map, cur_facts, ctx_id, depth + 1
+            )
+            out = dict(r1)
+            for k, v in r2.items():
+                out[k] = out[k].meet(v) if k in out else v
+            return out
+
+        if cond_inst.width == 1 and cond_inst.op is Op.SELECT and len(cond_inst.args) == 3:
+            c0, c_true, c_false = cond_inst.args
+            if take_true and isinstance(c_false, ConstInt) and (c_false.value & 1) == 0:
+                r1 = self._extract_branch_refinements(c0, True, def_map, cur_facts, ctx_id, depth + 1)
+                r2 = self._extract_branch_refinements(
+                    c_true, True, def_map, cur_facts, ctx_id, depth + 1
+                )
+                out = dict(r1)
+                for k, v in r2.items():
+                    out[k] = out[k].meet(v) if k in out else v
+                return out
+            if (not take_true) and isinstance(c_true, ConstInt) and (c_true.value & 1) == 1:
+                r1 = self._extract_branch_refinements(
+                    c0, False, def_map, cur_facts, ctx_id, depth + 1
+                )
+                r2 = self._extract_branch_refinements(
+                    c_false, False, def_map, cur_facts, ctx_id, depth + 1
+                )
+                out = dict(r1)
+                for k, v in r2.items():
+                    out[k] = out[k].meet(v) if k in out else v
+                return out
+
+        if len(cond_inst.args) != 2 or cond_inst.op not in _ICMP_NEGATE:
+            return {}
+
+        op = cond_inst.op if take_true else _ICMP_NEGATE[cond_inst.op]
+        lhs, rhs = cond_inst.args
+        w = int(cond_inst.extra.get("cmp_width", lhs.width))
+        if w <= 0:
+            return {}
+
+        refinements: dict[str, ReducedProduct] = {}
+        dummy_metrics = AnalysisMetrics()
+        local_cache: dict[CacheKey, DomainVal] = {}
+
+        def add_ref(var_name: str, prod: ReducedProduct) -> None:
+            refinements[var_name] = refinements[var_name].meet(prod) if var_name in refinements else prod
+
+        # Bitmask guard: `(x & C_mask) == C_expected` or `(x & single_bit) != 0`
+        for side_expr, side_const, eff_op in (
+            (lhs, rhs, op),
+            (rhs, lhs, _ICMP_FLIP_BOTH[op]),
+        ):
+            if isinstance(side_expr, SSARef) and isinstance(side_const, ConstInt):
+                and_inst = def_map.get(side_expr.name)
+                if (
+                    and_inst is not None
+                    and and_inst.kind == "op"
+                    and and_inst.op is Op.AND
+                    and len(and_inst.args) == 2
+                ):
+                    a0, a1 = and_inst.args
+                    target_var: SSARef | None = None
+                    mask_c: ConstInt | None = None
+                    if isinstance(a0, SSARef) and isinstance(a1, ConstInt):
+                        target_var, mask_c = a0, a1
+                    elif isinstance(a1, SSARef) and isinstance(a0, ConstInt):
+                        target_var, mask_c = a1, a0
+                    if target_var is not None and mask_c is not None:
+                        m_u = to_unsigned(mask_c.value, w)
+                        exp_u = to_unsigned(side_const.value, w)
+                        if eff_op is Op.ICMP_EQ:
+                            if (exp_u & (~m_u)) != 0:
+                                add_ref(target_var.name, ReducedProduct.bottom(w))
+                            else:
+                                z_bits = m_u & (~exp_u)
+                                o_bits = m_u & exp_u
+                                add_ref(
+                                    target_var.name,
+                                    ReducedProduct(
+                                        KnownBits(w, z_bits, o_bits),
+                                        UConstRange.top(w),
+                                        SConstRange.top(w),
+                                    ).reduce(),
+                                )
+                        elif (
+                            eff_op is Op.ICMP_NE
+                            and exp_u == 0
+                            and m_u > 0
+                            and (m_u & (m_u - 1)) == 0
+                        ):
+                            add_ref(
+                                target_var.name,
+                                ReducedProduct(
+                                    KnownBits(w, 0, m_u),
+                                    UConstRange.top(w),
+                                    SConstRange.top(w),
+                                ).reduce(),
+                            )
+
+        # Relational / constant refinement on LHS from RHS bounds
+        if isinstance(lhs, SSARef):
+            rhs_prod = self.query_product(
+                rhs, def_map, cur_facts, dummy_metrics, local_cache, ctx_id=ctx_id
+            )
+            r_lhs = _refine_var_by_rhs_product(op, w, rhs_prod)
+            if r_lhs is not None:
+                add_ref(lhs.name, r_lhs)
+
+        # Symmetric relational / constant refinement on RHS from LHS bounds
+        if isinstance(rhs, SSARef):
+            lhs_prod = self.query_product(
+                lhs, def_map, cur_facts, dummy_metrics, local_cache, ctx_id=ctx_id
+            )
+            r_rhs = _refine_var_by_rhs_product(_ICMP_FLIP_BOTH[op], w, lhs_prod)
+            if r_rhs is not None:
+                add_ref(rhs.name, r_rhs)
+
+        return refinements
+
+    def _compute_cfg_facts(self, fn: IRFunction) -> CFGFacts:
+        """Worklist fixpoint forward CFG reachability, interval & relational branch refinement."""
         if not fn.blocks:
-            return in_facts
+            return CFGFacts(set(), {}, {}, {})
 
+        def_map = fn.def_map()
         bb_map = {bb.label: bb for bb in fn.blocks}
-        in_facts[fn.blocks[0].label] = {}
+        defined_in_bb: dict[str, set[str]] = {
+            bb.label: {inst.result for inst in bb.insts if inst.result is not None}
+            for bb in fn.blocks
+        }
+        entry_lbl = fn.blocks[0].label
 
-        # Propagate edge refinements in block order (2 passes handles simple loops safely)
-        for _ in range(2):
-            for bb in fn.blocks:
-                cur = in_facts.get(bb.label, {})
-                if not bb.insts:
-                    continue
-                term = bb.insts[-1]
-                if term.kind != "br":
-                    continue
+        reachable: set[str] = {entry_lbl}
+        block_in: dict[str, dict[str, ReducedProduct]] = {entry_lbl: {}}
+        edge_facts: dict[tuple[str, str], dict[str, ReducedProduct]] = {}
+        block_rel: dict[str, set[RelFact]] = {entry_lbl: set()}
+        edge_rel: dict[tuple[str, str], set[RelFact]] = {}
+        visit_counts: dict[str, int] = {}
 
-                edges: list[tuple[str, dict[str, ReducedProduct]]] = []
+        worklist: deque[str] = deque([entry_lbl])
+        in_queue: set[str] = {entry_lbl}
+
+        while worklist:
+            lbl = worklist.popleft()
+            in_queue.discard(lbl)
+            bb = bb_map.get(lbl)
+            if bb is None or not bb.insts:
+                continue
+
+            cur = block_in.get(lbl, {})
+            if any(p.is_bottom for p in cur.values()):
+                continue
+            cur_rel = block_rel.get(lbl, set())
+
+            term = bb.insts[-1]
+            outgoing: list[tuple[str, dict[str, ReducedProduct], set[RelFact]]] = []
+
+            if term.kind == "br":
                 if term.extra.get("conditional"):
                     cond_val = term.args[0]
-                    cond_inst = def_map.get(cond_val.name) if isinstance(cond_val, SSARef) else None
-                    for take_true, tgt in (
-                        (True, term.extra["true_bb"]),
-                        (False, term.extra["false_bb"]),
+                    cond_prod = self.query_product(
+                        cond_val,
+                        def_map,
+                        cur,
+                        AnalysisMetrics(),
+                        {},
+                        ctx_id=f"br:{lbl}",
+                    )
+                    can_true = cond_prod.contains(1)
+                    can_false = cond_prod.contains(0)
+
+                    for take_true, allowed, tgt in (
+                        (True, can_true, str(term.extra["true_bb"])),
+                        (False, can_false, str(term.extra["false_bb"])),
                     ):
-                        edge_env = dict(cur)
-                        if cond_inst is not None:
-                            ref = _refine_branch_predicate(cond_inst, take_true)
-                            if ref is not None:
-                                var_name, prod = ref
-                                if var_name in edge_env:
-                                    edge_env[var_name] = edge_env[var_name].meet(prod)
-                                else:
-                                    edge_env[var_name] = prod
-                        edges.append((tgt, edge_env))
+                        if not allowed:
+                            continue
+                        e_env = dict(cur)
+                        refs = self._extract_branch_refinements(
+                            cond_val, take_true, def_map, cur, ctx_id=f"br:{lbl}"
+                        )
+                        for vname, prod in refs.items():
+                            e_env[vname] = e_env[vname].meet(prod) if vname in e_env else prod
+                        e_rel = cur_rel | self._extract_branch_relations(
+                            cond_val, take_true, def_map
+                        )
+                        if not any(p.is_bottom for p in e_env.values()):
+                            outgoing.append((tgt, e_env, e_rel))
                 else:
-                    edges.append((term.extra["target_bb"], dict(cur)))
+                    outgoing.append((str(term.extra["target_bb"]), dict(cur), set(cur_rel)))
 
-                for tgt, edge_env in edges:
-                    if tgt not in bb_map:
+            elif term.kind == "switch" and term.args:
+                sw_val = term.args[0]
+                sw_w = sw_val.width
+                sw_prod = self.query_product(
+                    sw_val, def_map, cur, AnalysisMetrics(), {}, ctx_id=f"sw:{lbl}"
+                )
+                case_pairs: list[tuple[ConstInt, str]] = term.extra.get("cases", [])
+                case_set = {to_unsigned(case_c.value, sw_w) for case_c, _ in case_pairs}
+                for case_c, case_lbl in case_pairs:
+                    u_c = to_unsigned(case_c.value, sw_w)
+                    if not sw_prod.contains(u_c):
                         continue
-                    if tgt not in in_facts:
-                        in_facts[tgt] = dict(edge_env)
+                    e_env = dict(cur)
+                    if isinstance(sw_val, SSARef) and sw_w > 0:
+                        c_prod = ReducedProduct.constant(sw_w, u_c)
+                        e_env[sw_val.name] = (
+                            e_env[sw_val.name].meet(c_prod) if sw_val.name in e_env else c_prod
+                        )
+                    outgoing.append((str(case_lbl), e_env, set(cur_rel)))
+                if not sw_prod.is_bottom:
+                    if sw_prod.ucr.hi - sw_prod.ucr.lo <= 64:
+                        rem = [
+                            v
+                            for v in range(sw_prod.ucr.lo, sw_prod.ucr.hi + 1)
+                            if sw_prod.contains(v) and v not in case_set
+                        ]
+                        if rem:
+                            def_env = dict(cur)
+                            if isinstance(sw_val, SSARef) and sw_w > 0:
+                                rem_prod = ReducedProduct(
+                                    KnownBits.top(sw_w),
+                                    UConstRange(sw_w, min(rem), max(rem)),
+                                    SConstRange.top(sw_w),
+                                ).reduce()
+                                def_env[sw_val.name] = (
+                                    def_env[sw_val.name].meet(rem_prod)
+                                    if sw_val.name in def_env
+                                    else rem_prod
+                                )
+                            outgoing.append((str(term.extra["default_bb"]), def_env, set(cur_rel)))
                     else:
-                        # Sound join at control-flow merge
-                        merged: dict[str, ReducedProduct] = {}
-                        prev = in_facts[tgt]
-                        for k in set(prev.keys()) & set(edge_env.keys()):
-                            merged[k] = prev[k].join(edge_env[k])
-                        in_facts[tgt] = merged
+                        outgoing.append((str(term.extra["default_bb"]), dict(cur), set(cur_rel)))
 
-        return in_facts
+            for tgt, e_env, e_rel in outgoing:
+                if tgt not in bb_map:
+                    continue
+                edge_key = (lbl, tgt)
+                prev_edge = edge_facts.get(edge_key)
+                if prev_edge is None:
+                    edge_facts[edge_key] = dict(e_env)
+                else:
+                    merged_edge: dict[str, ReducedProduct] = {}
+                    for k in set(prev_edge.keys()) & set(e_env.keys()):
+                        joined = prev_edge[k].join(e_env[k])
+                        if not (joined.kb.is_top and joined.ucr.is_top and joined.scr.is_top):
+                            merged_edge[k] = joined
+                    edge_facts[edge_key] = merged_edge
+
+                prev_erel = edge_rel.get(edge_key)
+                edge_rel[edge_key] = set(e_rel) if prev_erel is None else (prev_erel & e_rel)
+
+                # Recompute `block_in[tgt]` across ALL currently reachable incoming edges to `tgt`
+                tgt_bb = bb_map[tgt]
+                active_in_edges = [
+                    edge_facts[(p, tgt)] for p in tgt_bb.preds if (p, tgt) in edge_facts
+                ]
+                if not active_in_edges:
+                    continue
+
+                if len(active_in_edges) == 1:
+                    new_in = dict(active_in_edges[0])
+                else:
+                    common_vars = set.intersection(*(set(d.keys()) for d in active_in_edges))
+                    new_in = {}
+                    for k in common_vars:
+                        acc = active_in_edges[0][k]
+                        for d in active_in_edges[1:]:
+                            acc = acc.join(d[k])
+                        if not (acc.kb.is_top and acc.ucr.is_top and acc.scr.is_top):
+                            new_in[k] = acc
+
+                active_rels = [
+                    edge_rel[(p, tgt)] for p in tgt_bb.preds if (p, tgt) in edge_rel
+                ]
+                raw_rel = set.intersection(*active_rels) if active_rels else set()
+                defs_tgt = defined_in_bb.get(tgt, set())
+                new_rel = {
+                    rf for rf in raw_rel if rf[0] not in defs_tgt and rf[2] not in defs_tgt
+                }
+
+                # Widening safeguard on cyclic blocks (> 8 updates drops non-stabilized keys to Top)
+                visits = visit_counts.get(tgt, 0)
+                if visits >= 8 and tgt in block_in:
+                    old_in = block_in[tgt]
+                    new_in = {k: v for k, v in new_in.items() if k in old_in and old_in[k] == v}
+                    new_rel = block_rel.get(tgt, set()) & new_rel
+
+                first_reach = tgt not in reachable
+                reachable.add(tgt)
+                if (
+                    first_reach
+                    or block_in.get(tgt) != new_in
+                    or block_rel.get(tgt) != new_rel
+                ):
+                    block_in[tgt] = new_in
+                    block_rel[tgt] = new_rel
+                    visit_counts[tgt] = visits + 1
+                    if tgt not in in_queue:
+                        worklist.append(tgt)
+                        in_queue.add(tgt)
+
+        return CFGFacts(
+            reachable_blocks=reachable,
+            block_in=block_in,
+            edge_facts=edge_facts,
+            block_rel=block_rel,
+        )
 
     def _compute_domain(
         self,
@@ -569,23 +978,28 @@ class StaticAnalyzer:
         def_map: dict[str, IRInst],
         block_facts: dict[str, ReducedProduct],
         metrics: AnalysisMetrics,
-        cache: dict[tuple[str, DomainKind, int], DomainVal],
+        cache: dict[CacheKey, DomainVal],
+        ctx_id: str = "root",
+        cfg_facts: CFGFacts | None = None,
+        def_block_map: dict[str, str] | None = None,
         at_alarm: bool = False,
     ) -> DomainVal:
-        """Figure 2 & Figure 3: demand-driven abstract value query with instrumentation hooks."""
+        """Figure 2 & Figure 3: demand-driven abstract value query with edge-sensitive phis."""
         w = val.width
         if w <= 0:
             return domain_top(domain, 64)
         if isinstance(val, ConstInt):
             return domain_constant(domain, w, val.value)
+        if isinstance(val, UndefVal):
+            return domain_top(domain, w)
 
-        ckey = (val.name, domain, depth)
+        ckey: CacheKey = (ctx_id, val.name, domain, depth)
         if ckey in cache and self.miner is None and self.profiler is None:
             return cache[ckey]
 
         result = domain_top(domain, w)
         if val.name in block_facts and block_facts[val.name].width == w:
-            result = result.meet(block_facts[val.name].get(domain))
+            result = domain_meet(result, block_facts[val.name].get(domain))
 
         if depth > self.max_depth:
             return result
@@ -597,26 +1011,91 @@ class StaticAnalyzer:
         if inst.kind == "cast_width" and inst.args:
             src_v = inst.args[0]
             src_res = self._compute_domain(
-                src_v, domain, depth + 1, def_map, block_facts, metrics, cache, at_alarm=at_alarm
+                src_v,
+                domain,
+                depth + 1,
+                def_map,
+                block_facts,
+                metrics,
+                cache,
+                ctx_id=ctx_id,
+                cfg_facts=cfg_facts,
+                def_block_map=def_block_map,
+                at_alarm=at_alarm,
             )
             casted = _cast_domain_width(
                 src_res,
-                inst.extra["cast_op"],
+                str(inst.extra["cast_op"]),
                 int(inst.extra["src_width"]),
                 int(inst.extra["dst_width"]),
             )
-            result = result.meet(casted)
+            result = domain_meet(result, casted)
             cache[ckey] = result
             return result
 
-        if inst.kind == "phi" and inst.args:
+        if inst.kind == "phi" and "incoming" in inst.extra:
             acc = domain_bottom(domain, w)
-            for inc_v in inst.args:
+            phi_bb = def_block_map.get(val.name) if def_block_map is not None else None
+            incoming_pairs: list[tuple[IRValue, str]] = inst.extra["incoming"]
+            any_edge = False
+            for inc_v, pred_lbl in incoming_pairs:
+                if (
+                    cfg_facts is not None
+                    and phi_bb is not None
+                    and (pred_lbl, phi_bb) not in cfg_facts.edge_facts
+                ):
+                    continue
+                any_edge = True
+                if (
+                    cfg_facts is not None
+                    and phi_bb is not None
+                    and (pred_lbl, phi_bb) in cfg_facts.edge_facts
+                ):
+                    # Combine current path refinements with predecessor edge refinements
+                    pred_env = dict(cfg_facts.edge_facts[(pred_lbl, phi_bb)])
+                    for k_var, v_prod in block_facts.items():
+                        if k_var != val.name:
+                            pred_env[k_var] = (
+                                pred_env[k_var].meet(v_prod) if k_var in pred_env else v_prod
+                            )
+                    sub_ctx = f"edge:{pred_lbl}->{phi_bb}"
+                else:
+                    pred_env = block_facts
+                    sub_ctx = ctx_id
+
                 inc_res = self._compute_domain(
-                    inc_v, domain, depth + 1, def_map, block_facts, metrics, cache, at_alarm=at_alarm
+                    inc_v,
+                    domain,
+                    depth + 1,
+                    def_map,
+                    pred_env,
+                    metrics,
+                    cache,
+                    ctx_id=sub_ctx,
+                    cfg_facts=cfg_facts,
+                    def_block_map=def_block_map,
+                    at_alarm=at_alarm,
                 )
-                acc = acc.join(inc_res)
-            result = result.meet(acc)
+                acc = domain_join(acc, inc_res)
+
+            if not any_edge:
+                for inc_v, _ in incoming_pairs:
+                    inc_res = self._compute_domain(
+                        inc_v,
+                        domain,
+                        depth + 1,
+                        def_map,
+                        block_facts,
+                        metrics,
+                        cache,
+                        ctx_id=ctx_id,
+                        cfg_facts=cfg_facts,
+                        def_block_map=def_block_map,
+                        at_alarm=at_alarm,
+                    )
+                    acc = domain_join(acc, inc_res)
+
+            result = domain_meet(result, acc)
             cache[ckey] = result
             return result
 
@@ -626,25 +1105,32 @@ class StaticAnalyzer:
         metrics.total_queries[domain.value] += 1
         op_width = _inst_pattern_width(inst)
 
-        # 1. Built-in per-instruction transformer (Figure 2)
         op_args = tuple(
             self._compute_domain(
-                a, domain, depth + 1, def_map, block_facts, metrics, cache, at_alarm=at_alarm
+                a,
+                domain,
+                depth + 1,
+                def_map,
+                block_facts,
+                metrics,
+                cache,
+                ctx_id=ctx_id,
+                cfg_facts=cfg_facts,
+                def_block_map=def_block_map,
+                at_alarm=at_alarm,
             )
             for a in inst.args
         )
         base_out = eval_base_op(inst.op, domain, op_width, op_args)
-        base_result = result.meet(base_out)
+        base_result = domain_meet(result, base_out)
         metrics.baseline_bits[domain.value] += base_result.precision_bits()
 
-        # 2. Pass 1 hook: Pattern Mining (Section 4.1)
         if self.miner is not None and op_width > 0:
             budget = max(1, self.max_depth - depth)
             sliced = slice_ssa_dag(inst, def_map, budget=budget, target_width=op_width)
             if sliced is not None:
                 self.miner.record(domain, op_width, sliced, at_alarm=at_alarm)
 
-        # 3. Pass 2 hook: Abstract Input Profiling (Section 4.3)
         if self.profiler is not None and op_width > 0:
             for pat in self.profiler.candidates(domain, op_width, inst.op):
                 subst = match_ir_pattern(pat, inst, def_map, op_width)
@@ -660,13 +1146,15 @@ class StaticAnalyzer:
                         block_facts,
                         metrics,
                         cache,
+                        ctx_id=ctx_id,
+                        cfg_facts=cfg_facts,
+                        def_block_map=def_block_map,
                         at_alarm=at_alarm,
                     )
                     for inp in pat.inputs
                 )
                 self.profiler.record_input(domain, op_width, pat, obs_inputs)
 
-        # 4. Pass 3 hook: Lookup-Table Transformer Deployment (Figure 3 & Def 3.11)
         final_result = base_result
         if self.library is not None and op_width > 0:
             for tbl in self.library.candidates(domain, op_width, inst.op):
@@ -683,19 +1171,22 @@ class StaticAnalyzer:
                         block_facts,
                         metrics,
                         cache,
+                        ctx_id=ctx_id,
+                        cfg_facts=cfg_facts,
+                        def_block_map=def_block_map,
                         at_alarm=at_alarm,
                     )
                     for inp in tbl.pattern.inputs
                 )
                 tbl_out = tbl.lookup(leaf_vals)
                 if not tbl_out.is_top:
-                    merged = final_result.meet(tbl_out)
+                    merged = domain_meet(final_result, tbl_out)
                     if merged != final_result:
                         k = f"{domain.value}:{tbl.key}"
                         metrics.pattern_hits[k] = metrics.pattern_hits.get(k, 0) + 1
                     final_result = merged
 
-        if final_result != base_result and final_result.leq(base_result):
+        if final_result != base_result and domain_leq(final_result, base_result):
             metrics.improved_queries[domain.value] += 1
             gain = max(0.0, final_result.precision_bits() - base_result.precision_bits())
             metrics.bits_added[domain.value] += gain
@@ -709,49 +1200,131 @@ class StaticAnalyzer:
         def_map: dict[str, IRInst],
         block_facts: dict[str, ReducedProduct],
         metrics: AnalysisMetrics,
-        cache: dict[tuple[str, DomainKind, int], DomainVal],
+        cache: dict[CacheKey, DomainVal],
+        ctx_id: str = "root",
+        cfg_facts: CFGFacts | None = None,
+        def_block_map: dict[str, str] | None = None,
         at_alarm: bool = False,
     ) -> ReducedProduct:
-        kb = self._compute_domain(val, DomainKind.KNOWN_BITS, 0, def_map, block_facts, metrics, cache, at_alarm=at_alarm)
-        ucr = self._compute_domain(val, DomainKind.UCONST_RANGE, 0, def_map, block_facts, metrics, cache, at_alarm=at_alarm)
-        scr = self._compute_domain(val, DomainKind.SCONST_RANGE, 0, def_map, block_facts, metrics, cache, at_alarm=at_alarm)
-        prod = ReducedProduct(kb, ucr, scr)  # type: ignore[arg-type]
+        kb = self._compute_domain(
+            val,
+            DomainKind.KNOWN_BITS,
+            0,
+            def_map,
+            block_facts,
+            metrics,
+            cache,
+            ctx_id=ctx_id,
+            cfg_facts=cfg_facts,
+            def_block_map=def_block_map,
+            at_alarm=at_alarm,
+        )
+        ucr = self._compute_domain(
+            val,
+            DomainKind.UCONST_RANGE,
+            0,
+            def_map,
+            block_facts,
+            metrics,
+            cache,
+            ctx_id=ctx_id,
+            cfg_facts=cfg_facts,
+            def_block_map=def_block_map,
+            at_alarm=at_alarm,
+        )
+        scr = self._compute_domain(
+            val,
+            DomainKind.SCONST_RANGE,
+            0,
+            def_map,
+            block_facts,
+            metrics,
+            cache,
+            ctx_id=ctx_id,
+            cfg_facts=cfg_facts,
+            def_block_map=def_block_map,
+            at_alarm=at_alarm,
+        )
+        assert isinstance(kb, KnownBits)
+        assert isinstance(ucr, UConstRange)
+        assert isinstance(scr, SConstRange)
+        prod = ReducedProduct(kb, ucr, scr)
         return prod.reduce() if self.use_reduced_product else prod
 
     def analyze_function(self, fn: IRFunction, metrics: AnalysisMetrics) -> list[SafetyFinding]:
         findings: list[SafetyFinding] = []
         def_map = fn.def_map()
-        block_facts_map = self._compute_block_facts(fn)
+        def_block_map = {
+            inst.result: bb.label
+            for bb in fn.blocks
+            for inst in bb.insts
+            if inst.result is not None
+        }
+        cfg_facts = self._compute_cfg_facts(fn)
 
-        # Record static array sizes from allocas
-        array_sizes: dict[str, int] = {}
+        # Track fixed-size stack buffers and pointer-offset GEP chains `(capacity, base_offset_val)`
+        buffer_prov: dict[str, tuple[int, IRValue | None]] = {}
         for bb in fn.blocks:
             for inst in bb.insts:
                 if inst.kind == "alloca" and inst.extra.get("is_array") and inst.result:
-                    array_sizes[inst.result] = int(inst.extra["array_len"])
+                    buffer_prov[inst.result] = (int(inst.extra["array_len"]), None)
 
         for bb in fn.blocks:
-            bfacts = block_facts_map.get(bb.label, {})
-            cache: dict[tuple[str, DomainKind, int], DomainVal] = {}
+            bfacts = cfg_facts.block_in.get(bb.label, {})
+            cache: dict[CacheKey, DomainVal] = {}
+            ctx_id = f"bb:{bb.label}"
+            bb_unreachable = (
+                bb.label not in cfg_facts.reachable_blocks
+                or any(p.is_bottom for p in bfacts.values())
+            )
 
-            # Check if block is statically unreachable via branch contradiction
-            bb_unreachable = any(p.is_bottom for p in bfacts.values())
+            def qprod(
+                v: IRValue,
+                alarm_hook: bool = False,
+                _bfacts: dict[str, ReducedProduct] = bfacts,
+                _cache: dict[CacheKey, DomainVal] = cache,
+                _ctx_id: str = ctx_id,
+            ) -> ReducedProduct:
+                return self.query_product(
+                    v,
+                    def_map,
+                    _bfacts,
+                    metrics,
+                    {} if alarm_hook else _cache,
+                    ctx_id=_ctx_id,
+                    cfg_facts=cfg_facts,
+                    def_block_map=def_block_map,
+                    at_alarm=alarm_hook,
+                )
 
             for inst in bb.insts:
-                # 1. Division / Remainder by zero
+                # 1. Division / Remainder by zero (+ signed INT_MIN / -1 overflow UB)
                 if inst.kind == "op" and inst.op in (
-                    Op.UDIV, Op.UDIV_EXACT, Op.SDIV, Op.SDIV_EXACT, Op.UREM, Op.SREM
+                    Op.UDIV,
+                    Op.UDIV_EXACT,
+                    Op.SDIV,
+                    Op.SDIV_EXACT,
+                    Op.UREM,
+                    Op.SREM,
                 ):
-                    divisor = inst.args[1]
-                    prod = self.query_product(divisor, def_map, bfacts, metrics, cache)
+                    dividend, divisor = inst.args[0], inst.args[1]
+                    prod = qprod(divisor)
+                    is_signed_div = inst.op in (Op.SDIV, Op.SDIV_EXACT, Op.SREM)
+                    sdiv_ov_possible = False
+                    if is_signed_div and inst.width > 0:
+                        div_a_prod = qprod(dividend)
+                        smin_u = to_unsigned(signed_min(inst.width), inst.width)
+                        neg1_u = bitmask(inst.width)
+                        sdiv_ov_possible = div_a_prod.contains(smin_u) and prod.contains(neg1_u)
+
                     if bb_unreachable or prod.is_bottom:
                         status = "unreachable"
-                    elif prod.is_non_zero:
+                    elif prod.is_non_zero and not sdiv_ov_possible:
                         status = "safe"
                     else:
                         status = "alarm"
                         if self.miner is not None:
-                            self.query_product(divisor, def_map, bfacts, metrics, {}, at_alarm=True)
+                            qprod(divisor, alarm_hook=True)
                     findings.append(
                         SafetyFinding(
                             rule_id="div-by-zero",
@@ -760,9 +1333,14 @@ class StaticAnalyzer:
                             function=fn.name,
                             line_no=inst.line_no,
                             message=(
-                                f"Divisor {divisor} proven non-zero"
+                                f"Divisor {divisor} proven safe"
                                 if status == "safe"
-                                else f"Potential division/remainder by zero: divisor {divisor} may be 0"
+                                else (
+                                    f"Potential signed division overflow (INT_MIN/-1)"
+                                    f" on {dividend}/{divisor}"
+                                    if (prod.is_non_zero and sdiv_ov_possible)
+                                    else f"Potential division/remainder by zero: divisor {divisor} may be 0"
+                                )
                             ),
                             expression=inst.raw,
                             abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
@@ -771,11 +1349,17 @@ class StaticAnalyzer:
 
                 # 2. Oversized Shift UB
                 elif inst.kind == "op" and inst.op in (
-                    Op.SHL, Op.SHL_NSW, Op.SHL_NUW, Op.SHL_NSW_NUW,
-                    Op.LSHR, Op.LSHR_EXACT, Op.ASHR, Op.ASHR_EXACT,
+                    Op.SHL,
+                    Op.SHL_NSW,
+                    Op.SHL_NUW,
+                    Op.SHL_NSW_NUW,
+                    Op.LSHR,
+                    Op.LSHR_EXACT,
+                    Op.ASHR,
+                    Op.ASHR_EXACT,
                 ):
                     shamt = inst.args[1]
-                    prod = self.query_product(shamt, def_map, bfacts, metrics, cache)
+                    prod = qprod(shamt)
                     if bb_unreachable or prod.is_bottom:
                         status = "unreachable"
                     elif prod.ucr.hi < inst.width:
@@ -783,7 +1367,7 @@ class StaticAnalyzer:
                     else:
                         status = "alarm"
                         if self.miner is not None:
-                            self.query_product(shamt, def_map, bfacts, metrics, {}, at_alarm=True)
+                            qprod(shamt, alarm_hook=True)
                     findings.append(
                         SafetyFinding(
                             rule_id="shift-ub",
@@ -801,46 +1385,99 @@ class StaticAnalyzer:
                         )
                     )
 
-                # 3. Buffer / Array Out-Of-Bounds (GEP on fixed-size buffer)
+                # 3. Buffer / Array Out-Of-Bounds (fixed alloca, struct field, outer GEP, ptr alias)
                 elif inst.kind == "gep" and len(inst.args) >= 2:
                     base, idx_val = inst.args[0], inst.args[1]
-                    arr_len = inst.extra.get("array_len")
-                    if arr_len is None and isinstance(base, SSARef):
-                        arr_len = array_sizes.get(base.name)
+                    outer_indices: tuple[IRValue, ...] = tuple(
+                        inst.extra.get("outer_indices", ())
+                    )
+                    arr_len: int | None = inst.extra.get("array_len")
+                    prior_off: IRValue | None = None
+                    if isinstance(base, SSARef) and base.name in buffer_prov:
+                        prov_len, prov_off = buffer_prov[base.name]
+                        if arr_len is None:
+                            arr_len = prov_len
+                            prior_off = prov_off
+
+                    if arr_len is not None and inst.result is not None and prior_off is None:
+                        buffer_prov[inst.result] = (arr_len, idx_val)
+
                     if arr_len is not None and idx_val.width > 0:
-                        prod = self.query_product(idx_val, def_map, bfacts, metrics, cache)
-                        if bb_unreachable or prod.is_bottom:
-                            status = "unreachable"
-                        elif prod.ucr.hi < arr_len:
-                            status = "safe"
+                        prod = qprod(idx_val)
+                        outer_ok = True
+                        for out_v in outer_indices:
+                            if out_v.width > 0:
+                                op_out = qprod(out_v)
+                                if not (
+                                    op_out.is_bottom
+                                    or (op_out.ucr.lo == 0 and op_out.ucr.hi == 0)
+                                ):
+                                    outer_ok = False
+                                    break
+
+                        if prior_off is not None and prior_off.width > 0:
+                            p_prev = qprod(prior_off)
+                            eff_s_lo = p_prev.scr.lo + prod.scr.lo
+                            eff_s_hi = p_prev.scr.hi + prod.scr.hi
+                            eff_u_hi = p_prev.ucr.hi + prod.ucr.hi
+                            in_bounds = outer_ok and (
+                                eff_u_hi < arr_len
+                                or (eff_s_lo >= 0 and eff_s_hi < arr_len)
+                            )
                         else:
-                            status = "alarm"
-                            if self.miner is not None:
-                                self.query_product(idx_val, def_map, bfacts, metrics, {}, at_alarm=True)
-                        findings.append(
-                            SafetyFinding(
-                                rule_id="buffer-oob",
-                                status=status,
-                                source_file=fn.source_file,
-                                function=fn.name,
-                                line_no=inst.line_no,
-                                message=(
-                                    f"Buffer index {idx_val} proven in [0, {arr_len - 1}]"
-                                    if status == "safe"
-                                    else f"Potential buffer out-of-bounds: index {idx_val} may exceed [0, {arr_len - 1}]"
-                                ),
-                                expression=inst.raw,
-                                abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
+                            in_bounds = outer_ok and (prod.ucr.hi < arr_len)
+
+                        # Suppress finding on pure zero-offset array-to-pointer decay `gep %buf, 0, 0`
+                        is_pure_decay = (
+                            outer_ok
+                            and prior_off is None
+                            and isinstance(idx_val, ConstInt)
+                            and idx_val.value == 0
+                            and inst.result is not None
+                            and any(
+                                other.kind == "gep"
+                                and len(other.args) >= 1
+                                and other.args[0] == SSARef(inst.result, 0)
+                                for b2 in fn.blocks
+                                for other in b2.insts
                             )
                         )
+                        if not is_pure_decay:
+                            if bb_unreachable or prod.is_bottom:
+                                status = "unreachable"
+                            elif in_bounds:
+                                status = "safe"
+                            else:
+                                status = "alarm"
+                                if self.miner is not None:
+                                    qprod(idx_val, alarm_hook=True)
+                            findings.append(
+                                SafetyFinding(
+                                    rule_id="buffer-oob",
+                                    status=status,
+                                    source_file=fn.source_file,
+                                    function=fn.name,
+                                    line_no=inst.line_no,
+                                    message=(
+                                        f"Buffer index {idx_val} proven in [0, {arr_len - 1}]"
+                                        if status == "safe"
+                                        else (
+                                            f"Potential buffer out-of-bounds: index {idx_val} "
+                                            f"may exceed [0, {arr_len - 1}]"
+                                        )
+                                    ),
+                                    expression=inst.raw,
+                                    abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
+                                )
+                            )
 
-                # 4-6. Explicit safety check intrinsics / assertions
+                # 4-7. Explicit safety check intrinsics / assertions
                 elif inst.kind == "call":
-                    callee = inst.extra.get("callee", "")
+                    callee = str(inst.extra.get("callee", ""))
 
                     if callee == "fistful_assert" and len(inst.args) >= 1:
                         cond = inst.args[0]
-                        prod = self.query_product(cond, def_map, bfacts, metrics, cache)
+                        prod = qprod(cond)
                         if bb_unreachable or prod.is_bottom:
                             status = "unreachable"
                         elif prod.is_non_zero:
@@ -848,7 +1485,7 @@ class StaticAnalyzer:
                         else:
                             status = "alarm"
                             if self.miner is not None:
-                                self.query_product(cond, def_map, bfacts, metrics, {}, at_alarm=True)
+                                qprod(cond, alarm_hook=True)
                         findings.append(
                             SafetyFinding(
                                 rule_id="assert-violation",
@@ -868,16 +1505,26 @@ class StaticAnalyzer:
 
                     elif callee == "fistful_check_aligned" and len(inst.args) >= 2:
                         addr, align_v = inst.args[0], inst.args[1]
-                        align_c = align_v.value if isinstance(align_v, ConstInt) else 0
-                        prod = self.query_product(addr, def_map, bfacts, metrics, cache)
-                        if bb_unreachable or prod.is_bottom:
+                        prod = qprod(addr)
+                        align_prod = qprod(align_v)
+                        align_c = align_prod.ucr.constant_value or 0
+                        align_desc = (
+                            str(align_c)
+                            if align_c > 0
+                            else f"{align_v} ({align_prod.ucr})"
+                        )
+                        if bb_unreachable or prod.is_bottom or align_prod.is_bottom:
                             status = "unreachable"
-                        elif align_c > 0 and (align_c & (align_c - 1)) == 0 and prod.is_aligned_to(align_c):
+                        elif (
+                            align_c > 0
+                            and (align_c & (align_c - 1)) == 0
+                            and prod.is_aligned_to(align_c)
+                        ):
                             status = "safe"
                         else:
                             status = "alarm"
                             if self.miner is not None:
-                                self.query_product(addr, def_map, bfacts, metrics, {}, at_alarm=True)
+                                qprod(addr, alarm_hook=True)
                         findings.append(
                             SafetyFinding(
                                 rule_id="alignment",
@@ -886,9 +1533,12 @@ class StaticAnalyzer:
                                 function=fn.name,
                                 line_no=inst.line_no,
                                 message=(
-                                    f"Address/offset {addr} proven {align_c}-byte aligned"
+                                    f"Address/offset {addr} proven {align_desc}-byte aligned"
                                     if status == "safe"
-                                    else f"Potential misalignment: {addr} not proven {align_c}-byte aligned"
+                                    else (
+                                        f"Potential misalignment: {addr} not proven "
+                                        f"{align_desc}-byte aligned"
+                                    )
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"KB={prod.kb} (tz={prod.kb.count_trailing_zeros()})",
@@ -897,16 +1547,29 @@ class StaticAnalyzer:
 
                     elif callee == "fistful_check_bounds" and len(inst.args) >= 2:
                         idx_v, lim_v = inst.args[0], inst.args[1]
-                        lim_c = lim_v.value if isinstance(lim_v, ConstInt) else -1
-                        prod = self.query_product(idx_v, def_map, bfacts, metrics, cache)
-                        if bb_unreachable or prod.is_bottom:
+                        prod = qprod(idx_v)
+                        lim_prod = qprod(lim_v)
+                        lim_const = lim_prod.ucr.constant_value
+                        lim_desc = (
+                            str(lim_const)
+                            if lim_const is not None
+                            else f"{lim_v} ({lim_prod.ucr})"
+                        )
+                        rel_lt = _has_strict_unsigned_lt(
+                            idx_v,
+                            lim_v,
+                            prod,
+                            cfg_facts.block_rel.get(bb.label, set()),
+                            def_map,
+                        )
+                        if bb_unreachable or prod.is_bottom or lim_prod.is_bottom:
                             status = "unreachable"
-                        elif lim_c > 0 and prod.ucr.hi < lim_c:
+                        elif rel_lt or (lim_prod.ucr.lo >= 1 and prod.ucr.hi < lim_prod.ucr.lo):
                             status = "safe"
                         else:
                             status = "alarm"
                             if self.miner is not None:
-                                self.query_product(idx_v, def_map, bfacts, metrics, {}, at_alarm=True)
+                                qprod(idx_v, alarm_hook=True)
                         findings.append(
                             SafetyFinding(
                                 rule_id="buffer-oob",
@@ -915,9 +1578,9 @@ class StaticAnalyzer:
                                 function=fn.name,
                                 line_no=inst.line_no,
                                 message=(
-                                    f"Index {idx_v} proven within [0, {lim_c - 1}]"
+                                    f"Index {idx_v} proven < {lim_desc}"
                                     if status == "safe"
-                                    else f"Potential out-of-bounds: {idx_v} not proven < {lim_c}"
+                                    else f"Potential out-of-bounds: {idx_v} not proven < {lim_desc}"
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
@@ -926,7 +1589,7 @@ class StaticAnalyzer:
 
                     elif callee == "fistful_check_nonneg" and len(inst.args) >= 1:
                         val_v = inst.args[0]
-                        prod = self.query_product(val_v, def_map, bfacts, metrics, cache)
+                        prod = qprod(val_v)
                         if bb_unreachable or prod.is_bottom:
                             status = "unreachable"
                         elif prod.scr.lo >= 0 or prod.kb.is_non_negative:
@@ -934,7 +1597,7 @@ class StaticAnalyzer:
                         else:
                             status = "alarm"
                             if self.miner is not None:
-                                self.query_product(val_v, def_map, bfacts, metrics, {}, at_alarm=True)
+                                qprod(val_v, alarm_hook=True)
                         findings.append(
                             SafetyFinding(
                                 rule_id="signed-nonneg",
@@ -952,13 +1615,17 @@ class StaticAnalyzer:
                             )
                         )
 
-                    elif callee in (
-                        "fistful_check_no_uoverflow_add",
-                        "fistful_check_no_soverflow_add",
-                    ) and len(inst.args) >= 2:
+                    elif (
+                        callee
+                        in (
+                            "fistful_check_no_uoverflow_add",
+                            "fistful_check_no_soverflow_add",
+                        )
+                        and len(inst.args) >= 2
+                    ):
                         a_v, b_v = inst.args[0], inst.args[1]
-                        pa = self.query_product(a_v, def_map, bfacts, metrics, cache)
-                        pb = self.query_product(b_v, def_map, bfacts, metrics, cache)
+                        pa = qprod(a_v)
+                        pb = qprod(b_v)
                         w = a_v.width
                         if bb_unreachable or pa.is_bottom or pb.is_bottom:
                             status = "unreachable"
@@ -967,10 +1634,14 @@ class StaticAnalyzer:
                         else:
                             lo = pa.scr.lo + pb.scr.lo
                             hi = pa.scr.hi + pb.scr.hi
-                            status = "safe" if (signed_min(w) <= lo and hi <= signed_max(w)) else "alarm"
+                            status = (
+                                "safe"
+                                if (signed_min(w) <= lo and hi <= signed_max(w))
+                                else "alarm"
+                            )
                         if status == "alarm" and self.miner is not None:
-                            self.query_product(a_v, def_map, bfacts, metrics, {}, at_alarm=True)
-                            self.query_product(b_v, def_map, bfacts, metrics, {}, at_alarm=True)
+                            qprod(a_v, alarm_hook=True)
+                            qprod(b_v, alarm_hook=True)
                         findings.append(
                             SafetyFinding(
                                 rule_id="integer-overflow",
