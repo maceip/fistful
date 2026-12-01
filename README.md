@@ -128,9 +128,28 @@ pip install -e ".[dev]"
 fistful demo --out out/
 ```
 
-This mines patterns, synthesizes and two-tier SMT-audits lookup tables and parametric rules, reports false positives eliminated, checks 100% alarm-set inclusion on `benchmarks/true_bugs.c`, and writes 6 SHA-256-bound artifacts to `out/`: `tables.json`, `fistful_tables.h`, `fistful_tables.rs`, `results.sarif`, `report.json`, and `bug_suite.json`.
+This mines patterns, synthesizes and two-tier SMT-audits lookup tables and parametric rules, renders **`rustc`-style C source-snippet + proof-witness diagnostics**, verifies 100% alarm-set inclusion on `benchmarks/true_bugs.c`, and writes 7 artifacts to `out/`: `tables.json`, `fistful_tables.h`, `fistful_tables.rs`, `results.sarif` (with C source snippets & witness metadata), `report.json`, `report.html` (interactive standalone viewer), and `bug_suite.json`.
 
-### 2. Run the Pipeline or Live Table Audit
+```text
+proven[alignment]: `aligned` proven 8-byte aligned
+  --> allocator_align.c:10:5 (@align_down_mod8)
+      |
+    9 |     uint32_t aligned = x - (x % 8u);
+   10 |     fistful_check_aligned(aligned, 8u);
+      |                           ^^^^^^^ KB=KB32(z=0x7,o=0x0) (tz=3)
+   = baseline : KB=KB32(z=0x0,o=0x0) (tz=0) (Potential misalignment: `aligned` not proven 8-byte aligned)
+   = witness  : [kb i32] sub(x0, urem(x0, x1)): (KB32(z=0x0,o=0x0), KB32(z=0xfffffff7,o=0x8)) -> KB32(z=0x7,o=0x0)
+
+error[buffer-oob]: Potential buffer out-of-bounds: index `idx` may exceed `buf[16]` bounds [0, 15]
+  --> true_bugs.c:14:5 (@bug_oob_off_by_one)
+      |
+   13 |     uint32_t idx = (x <= 16u) ? x : 0u;
+   14 |     buf[idx] = v;
+      |         ^^^ KB=KB64(z=0xffffffffffffffe0,o=0x0) UCR=u64[0, 16] SCR=s64[0, 16]
+   = witness  : [ucr i32] select(icmp_ult(x0, x1), x0, x2): (u32[0, 4294967295], u32[17, 17], u32[0, 0]) -> u32[0, 16]
+```
+
+### 2. Run the Pipeline, Source-Annotated `--explain`, or Live Table Audit
 
 ```bash
 # Train and evaluate on a directory of .c or .ll files (MAX or FAST mode)
@@ -139,8 +158,8 @@ fistful pipeline path/to/src/ --mode max --out out/
 # Cross-validation: synthesize on train_dir/, evaluate generalization on held_out/
 fistful pipeline train_dir/ --eval held_out/ --out out/
 
-# Analyze with pre-synthesized tables and emit SARIF 2.1.0
-fistful analyze path/to/file.c --tables out/tables.json --sarif results.sarif --fail-on-alarm
+# Analyze with pre-synthesized tables, render C proof witnesses, and emit SARIF + HTML
+fistful analyze path/to/file.c --tables out/tables.json --explain --sarif results.sarif --html report.html --fail-on-alarm
 
 # Re-run live Bitwuzla + 2w-bit LangRef SMT soundness audit on any tables.json
 fistful audit-tables --tables out/tables.json
@@ -242,13 +261,14 @@ npm run verify -- ../out
 | `src/fistful/audit.py` | Standalone `IndependentSoundnessAuditor` (`2w`-bit LLVM LangRef arithmetic spec + concrete differential checker) |
 | `src/fistful/tables.py` | `LookupTableTransformer`, lattice widening, dyadic alignment completion, intra/cross-pattern pruning, SHA-256 binding |
 | `src/fistful/base_transformers.py` | Sound per-instruction baseline transformers (`eval_base_op` & `eval_sequential_base`) |
-| `src/fistful/llvm_parser.py` | LLVM 18–21 IR parser, `-fwrapv` Clang C frontend, Braun et al. `mem2reg`, ICmp/negated-`select` canonicalization |
-| `src/fistful/analyzer.py` | Worklist CFG reachability, relational/bitmask/`switch` refinement, edge-sensitive `phi`s, 7 safety rule IDs |
-| `src/fistful/pipeline.py` | End-to-end SimplyTheBest orchestration, post-reduction alarm prioritization, before/after metrics |
-| `src/fistful/codegen.py` | C99 header (`-Wpedantic`), `#![no_std]` Rust module (`-D warnings`), and SARIF 2.1.0 exporters |
-| `src/fistful/cli.py` | `fistful` CLI (`demo`, `pipeline`, `analyze`, `verify-completeness`, `audit-tables`, `export`) |
+| `src/fistful/llvm_parser.py` | LLVM 18–21 IR parser, `-g -fwrapv` Clang C frontend (DWARF line/col & var names), Braun `mem2reg` |
+| `src/fistful/analyzer.py` | Worklist CFG reachability, relational/bitmask/`switch` refinement, edge-sensitive `phi`s, proof witnesses |
+| `src/fistful/diagnostics.py` | `rustc`-style C source-snippet & proof-witness formatter + standalone interactive HTML report exporter |
+| `src/fistful/pipeline.py` | End-to-end SimplyTheBest orchestration, post-reduction alarm prioritization, before/after pairing |
+| `src/fistful/codegen.py` | C99 header (`-Wpedantic`), `#![no_std]` Rust module (`-D warnings`), and snippet-enriched SARIF 2.1.0 |
+| `src/fistful/cli.py` | `fistful` CLI (`demo`, `pipeline`, `analyze --explain --html`, `verify-completeness`, `audit-tables`, `export`) |
 | `benchmarks/` | 5 safe C benchmark suites (38 checks) + `true_bugs.c` negative vulnerability suite (6 real bugs) |
-| `tests/` | 21 unit, SMT exactness, randomized soundness fuzz, live C99/Rust binary execution, and 5-fold CV tests |
+| `tests/` | 22 unit, SMT exactness, randomized soundness fuzz, source-mapping/witness, C99/Rust binary, and 5-fold CV tests |
 | `proof-gate/` | `@gdp-ts/core` CI proof gate with live Bitwuzla re-auditing, SHA-256 binding, and 6 adversarial tests |
 
 ---

@@ -24,9 +24,11 @@ jobs:
         run: mypy src/ tests/
       - name: Run Python test, soundness fuzz, 5-fold CV & C/Rust execution suite
         run: pytest
-      - name: Run SimplyTheBest demo, exhaustive completeness check & live SMT audit
+      - name: Run SimplyTheBest demo, source-mapped diagnostics, completeness & live SMT audit
         run: |
           fistful demo --out out/
+          fistful analyze benchmarks/allocator_align.c --tables out/tables.json --explain
+          test -s out/report.html
           fistful verify-completeness --width 3 --json out/completeness.json
           fistful audit-tables --tables out/tables.json --json out/live_audit.json
       - name: Upload static analysis evidence bundle

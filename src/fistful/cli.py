@@ -9,10 +9,11 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .analyzer import StaticAnalyzer
+from .analyzer import AnalysisReport, StaticAnalyzer
 from .audit import IndependentSoundnessAuditor
 from .codegen import export_c_header, export_rust_module, export_sarif
 from .completeness import verify_completeness_table_detailed
+from .diagnostics import export_html_report, format_finding_rustc, format_report_rustc
 from .domains import DomainKind
 from .llvm_parser import IRModule, load_ir_file
 from .pipeline import PipelineConfig, PipelineResult, run_pipeline
@@ -52,10 +53,11 @@ def _parse_domains(spec: str) -> tuple[DomainKind, ...]:
     return tuple(out)
 
 
-def _print_pipeline_summary(res: PipelineResult) -> None:
+def _print_pipeline_summary(res: PipelineResult, *, max_diag: int = 8) -> None:
     b = res.baseline
     d = res.deployed
     f = res.funnel
+    use_color = sys.stdout.isatty()
 
     print("=" * 80)
     print("  FISTFUL — Profile-Guided Abstract Transformer Synthesis for Static Analysis")
@@ -115,16 +117,33 @@ def _print_pipeline_summary(res: PipelineResult) -> None:
     print()
 
     if res.eliminated_alarms:
-        print(f"4. Eliminated False Positives ({len(res.eliminated_alarms)})")
-        for item in res.eliminated_alarms[:20]:
-            fname = Path(item.source_file).name
-            print(
-                f"   [PROVEN SAFE] {fname}:{item.line_no} @{item.function} "
-                f"({item.rule_id}) — {item.message}"
-            )
-        if len(res.eliminated_alarms) > 20:
-            print(f"   ... and {len(res.eliminated_alarms) - 20} more")
+        print(
+            f"4. Discharged False Positives — Source & Proof-Witness Diagnostics "
+            f"({len(res.eliminated_alarms)} total)"
+        )
         print()
+        # Show diverse representative proof witnesses across files before truncating
+        seen_files: set[str] = set()
+        diverse_first: list[int] = []
+        rest_indices: list[int] = []
+        for idx, item in enumerate(res.eliminated_alarms):
+            if item.source_file not in seen_files:
+                seen_files.add(item.source_file)
+                diverse_first.append(idx)
+            else:
+                rest_indices.append(idx)
+        ordered = [res.eliminated_alarms[i] for i in (diverse_first + rest_indices)]
+        shown = ordered[:max_diag]
+        for item in shown:
+            for line in format_finding_rustc(item, color=use_color).splitlines():
+                print(f"   {line}")
+            print()
+        if len(ordered) > max_diag:
+            print(
+                f"   ... and {len(ordered) - max_diag} more discharged false positives "
+                f"(see report.html / --explain for all {len(ordered)})"
+            )
+            print()
 
     if res.library.tables:
         print(
@@ -181,9 +200,11 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
         (out_dir / "report.json").write_text(
             json.dumps(res.to_dict(), indent=2) + "\n", encoding="utf-8"
         )
+        (out_dir / "report.html").write_text(export_html_report(res), encoding="utf-8")
         print(
             f"Artifacts written to {out_dir}/ "
-            f"(tables.json, fistful_tables.h, fistful_tables.rs, results.sarif, report.json)"
+            f"(tables.json, fistful_tables.h, fistful_tables.rs, results.sarif, "
+            f"report.json, report.html)"
         )
 
     return 0
@@ -195,26 +216,52 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     analyzer = StaticAnalyzer(library=lib, max_depth=args.max_depth)
     report = analyzer.analyze_modules(mods)
 
+    # If tables were supplied and `--explain` is active, compare against baseline for diff notes
+    if lib is not None and args.explain:
+        from dataclasses import replace
+
+        base_rep = StaticAnalyzer(library=None, max_depth=args.max_depth).analyze_modules(mods)
+        base_by_key = {
+            (f.source_file, f.function, f.line_no, f.rule_id, f.expression): f
+            for f in base_rep.findings
+        }
+        enriched = []
+        for df in report.findings:
+            bf = base_by_key.get(
+                (df.source_file, df.function, df.line_no, df.rule_id, df.expression)
+            )
+            if bf is not None and bf.status == "alarm" and df.status == "safe":
+                df = replace(
+                    df,
+                    baseline_abstract_value=bf.abstract_value,
+                    baseline_message=bf.message,
+                )
+            enriched.append(df)
+        report = AnalysisReport(findings=enriched, metrics=report.metrics)
+
     print(
         f"Analyzed {len(mods)} module(s): {report.total_checks} checks "
         f"({len(report.safe_checks)} safe, {len(report.alarms)} alarms) "
         f"in {report.metrics.elapsed_ms:.2f} ms"
     )
-    for f in report.alarms:
-        fname = Path(f.source_file).name
-        print(
-            f"  [ALARM] {fname}:{f.line_no} @{f.function} [{f.rule_id}] "
-            f"{f.message} ({f.abstract_value})"
-        )
+    rendered = format_report_rustc(
+        report, include_safe=args.explain, color=sys.stdout.isatty()
+    )
+    if rendered:
+        print()
+        print(rendered)
 
     if args.sarif:
         Path(args.sarif).write_text(
-            json.dumps(export_sarif(report), indent=2) + "\n", encoding="utf-8"
+            json.dumps(export_sarif(report, include_proven=args.explain), indent=2) + "\n",
+            encoding="utf-8",
         )
     if args.json:
         Path(args.json).write_text(
             json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8"
         )
+    if args.html:
+        Path(args.html).write_text(export_html_report(report), encoding="utf-8")
 
     return 1 if (args.fail_on_alarm and report.alarms) else 0
 
@@ -314,6 +361,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
     _print_pipeline_summary(res)
 
     bug_payload: dict[str, Any] | None = None
+    dep_bugs: AnalysisReport | None = None
     if bug_file.exists():
         bug_mods = [load_ir_file(bug_file)]
         base_bugs = StaticAnalyzer(library=None).analyze_modules(bug_mods)
@@ -349,6 +397,12 @@ def cmd_demo(args: argparse.Namespace) -> int:
             print(
                 "   PASS: 0 false negatives (100% alarm-set inclusion preserved on real bugs!)"
             )
+            print()
+            use_color = sys.stdout.isatty()
+            for bf in dep_bugs.alarms[:2]:
+                for line in format_finding_rustc(bf, color=use_color).splitlines():
+                    print(f"   {line}")
+                print()
         else:
             print(
                 f"   FAIL: Missed baseline bug alarm(s): {missed_keys}",
@@ -367,16 +421,20 @@ def cmd_demo(args: argparse.Namespace) -> int:
             export_rust_module(res.library), encoding="utf-8"
         )
         (out_dir / "results.sarif").write_text(
-            json.dumps(export_sarif(res.deployed), indent=2) + "\n", encoding="utf-8"
+            json.dumps(export_sarif(res.deployed, include_proven=True), indent=2) + "\n",
+            encoding="utf-8",
         )
         (out_dir / "report.json").write_text(
             json.dumps(res.to_dict(), indent=2) + "\n", encoding="utf-8"
+        )
+        (out_dir / "report.html").write_text(
+            export_html_report(res, bug_report=dep_bugs), encoding="utf-8"
         )
         if bug_payload is not None:
             (out_dir / "bug_suite.json").write_text(
                 json.dumps(bug_payload, indent=2) + "\n", encoding="utf-8"
             )
-        print(f"\nExported demo artifacts to {out_dir}/")
+        print(f"Exported demo artifacts (including report.html) to {out_dir}/")
 
     return 0
 
@@ -415,7 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-verify", action="store_true", help="Skip independent SMT soundness audit"
     )
     p_pipe.add_argument(
-        "--out", help="Output directory for tables.json, C/Rust headers, SARIF, and report"
+        "--out", help="Output directory for tables.json, C/Rust headers, SARIF, JSON, and HTML"
     )
     p_pipe.set_defaults(func=cmd_pipeline)
 
@@ -425,8 +483,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("inputs", nargs="+", help="Input .c / .ll files or directories")
     p_an.add_argument("--tables", help="Path to synthesized tables.json")
     p_an.add_argument("--max-depth", type=int, default=6)
+    p_an.add_argument(
+        "--explain",
+        action="store_true",
+        help="Render rustc-style C source snippets and SMT proof witnesses for proven-safe checks",
+    )
     p_an.add_argument("--sarif", help="Write SARIF 2.1.0 report to file")
     p_an.add_argument("--json", help="Write JSON report to file")
+    p_an.add_argument("--html", help="Write self-contained interactive HTML report to file")
     p_an.add_argument(
         "--fail-on-alarm",
         action="store_true",

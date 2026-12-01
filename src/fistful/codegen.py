@@ -565,8 +565,14 @@ def _rs_val_init(val: Any) -> str:
     raise TypeError(type(val))
 
 
-def export_sarif(report: AnalysisReport) -> dict[str, Any]:
-    """Emit SARIF 2.1.0 JSON for all unresolved alarms in an AnalysisReport."""
+def export_sarif(
+    report: AnalysisReport,
+    *,
+    include_proven: bool = False,
+) -> dict[str, Any]:
+    """Emit SARIF 2.1.0 JSON with source snippets, columns, and proof-witness metadata."""
+    from .diagnostics import get_source_line
+
     rules_meta = {
         "div-by-zero": "Potential division/remainder by zero or signed INT_MIN / -1 overflow",
         "shift-ub": "Potential oversized shift undefined behavior",
@@ -577,22 +583,44 @@ def export_sarif(report: AnalysisReport) -> dict[str, Any]:
         "assert-violation": "Static safety assertion could not be proven",
     }
 
+    target_findings = (
+        [f for f in report.findings if f.status in ("alarm", "safe")]
+        if include_proven
+        else report.alarms
+    )
+
     results: list[dict[str, Any]] = []
-    for f in report.alarms:
+    for f in target_findings:
+        region: dict[str, Any] = {"startLine": max(1, f.line_no)}
+        if f.col_no > 0:
+            region["startColumn"] = f.col_no
+        src_line = get_source_line(f.source_file, f.line_no)
+        if src_line is not None:
+            region["snippet"] = {"text": src_line}
+
+        props: dict[str, Any] = {"abstractValue": f.abstract_value}
+        if f.subject:
+            props["subject"] = f.subject
+        if f.baseline_abstract_value:
+            props["baselineAbstractValue"] = f.baseline_abstract_value
+        if f.witness_rules:
+            props["witnessRules"] = list(f.witness_rules)
+
         results.append(
             {
                 "ruleId": f.rule_id,
-                "level": "warning",
+                "level": "warning" if f.status == "alarm" else "note",
                 "message": {"text": f"{f.message} [{f.abstract_value}]"},
                 "locations": [
                     {
                         "physicalLocation": {
                             "artifactLocation": {"uri": str(Path(f.source_file).name)},
-                            "region": {"startLine": max(1, f.line_no)},
+                            "region": region,
                         },
                         "logicalLocations": [{"name": f.function, "kind": "function"}],
                     }
                 ],
+                "properties": props,
             }
         )
 

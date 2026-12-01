@@ -63,6 +63,7 @@ class IRInst:
     args: tuple[IRValue, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
     line_no: int = 0
+    col_no: int = 0
     raw: str = ""
 
 
@@ -80,6 +81,7 @@ class IRFunction:
     params: list[tuple[str, int]]  # (ssa_name, bitwidth; 0 if ptr/non-int)
     blocks: list[IRBlock]
     source_file: str = "<memory>"
+    var_names: dict[str, str] = field(default_factory=dict)
 
     def all_insts(self) -> list[IRInst]:
         out: list[IRInst] = []
@@ -89,6 +91,19 @@ class IRFunction:
 
     def def_map(self) -> dict[str, IRInst]:
         return {inst.result: inst for bb in self.blocks for inst in bb.insts if inst.result}
+
+    def format_value(self, val: IRValue) -> str:
+        """Return source-level C/IR variable name or literal for diagnostics."""
+        if isinstance(val, ConstInt):
+            return str(val.value)
+        if isinstance(val, UndefVal):
+            return str(val)
+        if val.name in self.var_names:
+            return self.var_names[val.name]
+        raw_ident = val.name[1:] if val.name.startswith("%") else val.name
+        if raw_ident and not raw_ident.isdigit() and not raw_ident.startswith("m2r.phi."):
+            return raw_ident
+        return val.name
 
 
 @dataclass
@@ -102,6 +117,13 @@ _INT_TY_RE = re.compile(r"^i(\d+)$")
 _DEFINE_RE = re.compile(r"define\s+.*?@([\w.\-$]+)\s*\(([^)]*)\)")
 _LABEL_RE = re.compile(r"^([\w.\-$]+):")
 _STRUCT_DEF_RE = re.compile(r"^(%[\w.\-$]+)\s*=\s*type\s*\{(.+)\}$")
+_DI_LOC_RE = re.compile(r"^!(\d+)\s*=\s*!DILocation\(line:\s*(\d+)(?:,\s*column:\s*(\d+))?")
+_DI_VAR_RE = re.compile(r'^!(\d+)\s*=\s*!DILocalVariable\(name:\s*"([^"]+)"')
+_DBG_INTRINSIC_RE = re.compile(
+    r"(?:@llvm\.dbg\.(?:declare|value|assign)\s*\(\s*metadata\s+\S+\s+(%[\w.\-$]+)\s*,\s*metadata\s+!(\d+)"
+    r"|#dbg_(?:declare|value|assign)\s*\(\s*\S+\s+(%[\w.\-$]+)\s*,\s*!(\d+))"
+)
+_DBG_ATTACH_RE = re.compile(r"!\bdbg\s+!(\d+)")
 
 _PURE_SPECULATE_KINDS: frozenset[str] = frozenset({"op", "cast_width"})
 
@@ -894,7 +916,9 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                     and inst.args[0].name in alloca_widths
                 ):
                     alloca_widths.pop(inst.args[0].name, None)
-            elif inst.kind == "call" and inst.extra.get("callee", "").startswith("llvm.lifetime."):
+            elif inst.kind == "call" and inst.extra.get("callee", "").startswith(
+                ("llvm.lifetime.", "llvm.dbg.")
+            ):
                 continue
             else:
                 for a in inst.args:
@@ -910,6 +934,8 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                 for a_name, a_w in alloca_widths.items():
                     phi_res = f"%m2r.phi.{phi_counter}"
                     phi_counter += 1
+                    if a_name in fn.var_names:
+                        fn.var_names[phi_res] = fn.var_names[a_name]
                     p_inst = IRInst(
                         result=phi_res,
                         kind="phi",
@@ -917,6 +943,7 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                         args=(),
                         extra={"incoming": []},
                         line_no=bb.insts[0].line_no if bb.insts else 0,
+                        col_no=bb.insts[0].col_no if bb.insts else 0,
                         raw=f"{phi_res} = phi i{a_w}",
                     )
                     provisional_phis[(bb.label, a_name)] = p_inst
@@ -950,7 +977,11 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                     and isinstance(inst.args[1], SSARef)
                     and inst.args[1].name in alloca_widths
                 ):
-                    env[inst.args[1].name] = inst.args[0]
+                    ptr_name = inst.args[1].name
+                    stored_val = inst.args[0]
+                    if isinstance(stored_val, SSARef) and ptr_name in fn.var_names:
+                        fn.var_names.setdefault(stored_val.name, fn.var_names[ptr_name])
+                    env[ptr_name] = stored_val
                     continue
                 if (
                     inst.kind == "load"
@@ -959,7 +990,10 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                 ):
                     ptr_name = inst.args[0].name
                     if inst.result is not None:
-                        subst[inst.result] = env[ptr_name]
+                        cur_val = env[ptr_name]
+                        subst[inst.result] = cur_val
+                        if ptr_name in fn.var_names and isinstance(cur_val, SSARef):
+                            fn.var_names.setdefault(cur_val.name, fn.var_names[ptr_name])
                     continue
                 if inst.kind == "alloca" and inst.result in alloca_widths:
                     continue
@@ -1011,6 +1045,13 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                                 unique_non_self.append(v)
                         if len(unique_non_self) == 1:
                             subst[inst.result] = unique_non_self[0]
+                            if (
+                                inst.result in fn.var_names
+                                and isinstance(unique_non_self[0], SSARef)
+                            ):
+                                fn.var_names.setdefault(
+                                    unique_non_self[0].name, fn.var_names[inst.result]
+                                )
                             trivial_changed = True
                             continue
                     kept_insts.append(inst)
@@ -1081,11 +1122,15 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                 continue
 
             selects: list[IRInst] = []
+            br_line = head.insts[-1].line_no
+            br_col = head.insts[-1].col_no
             for p in phis:
                 inc_by_lbl: dict[str, IRValue] = {lbl: val for val, lbl in p.extra["incoming"]}
                 if t_lbl not in inc_by_lbl or f_lbl not in inc_by_lbl:
                     selects = []
                     break
+                sel_line = p.line_no if p.line_no > 0 else br_line
+                sel_col = p.col_no if p.col_no > 0 else br_col
                 selects.append(
                     IRInst(
                         result=p.result,
@@ -1093,7 +1138,8 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
                         width=p.width,
                         op=Op.SELECT,
                         args=(cond, inc_by_lbl[t_lbl], inc_by_lbl[f_lbl]),
-                        line_no=p.line_no,
+                        line_no=sel_line,
+                        col_no=sel_col,
                         raw=(
                             f"{p.result} = select i1 {cond}, "
                             f"i{p.width} {inc_by_lbl[t_lbl]}, i{p.width} {inc_by_lbl[f_lbl]}"
@@ -1116,24 +1162,61 @@ def promote_ssa_and_selects(fn: IRFunction) -> None:
             changed = True
             break
 
+    # Propagate variable names across integer width casts (`zext`/`sext`/`trunc`)
+    for bb in fn.blocks:
+        for inst in bb.insts:
+            if (
+                inst.kind == "cast_width"
+                and inst.result is not None
+                and inst.args
+                and isinstance(inst.args[0], SSARef)
+                and inst.args[0].name in fn.var_names
+            ):
+                fn.var_names.setdefault(inst.result, fn.var_names[inst.args[0].name])
+
     _canonicalize_ir_icmps_and_selects(fn)
     _rebuild_cfg(fn)
 
 
-def _join_multiline_body(lines: list[str], start_idx: int) -> tuple[list[tuple[int, str]], int]:
-    """Read function body lines up to closing `}`, joining multi-line instructions (e.g. `switch [...]`)."""
-    out: list[tuple[int, str]] = []
+def _join_multiline_body(
+    lines: list[str],
+    start_idx: int,
+    di_locs: dict[str, tuple[int, int]],
+    di_vars: dict[str, str],
+    fn_var_names: dict[str, str],
+) -> tuple[list[tuple[int, int, str]], int]:
+    """Read function body lines up to closing `}`, joining multi-line instructions
+    while harvesting `!dbg` source locations and `DILocalVariable` names.
+    """
+    out: list[tuple[int, int, str]] = []
     i = start_idx
     n = len(lines)
     while i < n:
         raw = lines[i]
+        dm = _DBG_INTRINSIC_RE.search(raw)
+        if dm:
+            reg = dm.group(1) or dm.group(3)
+            vid = dm.group(2) or dm.group(4)
+            if reg and vid and vid in di_vars:
+                fn_var_names[reg] = di_vars[vid]
+            i += 1
+            continue
+
         clean = _strip_metadata_and_comments(raw)
         if clean == "}":
             return out, i
-        if not clean:
+        if not clean or clean.startswith("#dbg_"):
             i += 1
             continue
+
         line_no = i + 1
+        col_no = 0
+        loc_m = _DBG_ATTACH_RE.search(raw)
+        if loc_m and loc_m.group(1) in di_locs:
+            dl_line, dl_col = di_locs[loc_m.group(1)]
+            if dl_line > 0:
+                line_no, col_no = dl_line, dl_col
+
         acc = [clean]
         balance = (
             clean.count("[")
@@ -1143,7 +1226,14 @@ def _join_multiline_body(lines: list[str], start_idx: int) -> tuple[list[tuple[i
         )
         while balance > 0 and (i + 1) < n:
             i += 1
-            nxt = _strip_metadata_and_comments(lines[i])
+            nxt_raw = lines[i]
+            if loc_m is None:
+                loc_m = _DBG_ATTACH_RE.search(nxt_raw)
+                if loc_m and loc_m.group(1) in di_locs:
+                    dl_line, dl_col = di_locs[loc_m.group(1)]
+                    if dl_line > 0:
+                        line_no, col_no = dl_line, dl_col
+            nxt = _strip_metadata_and_comments(nxt_raw)
             if nxt:
                 acc.append(nxt)
                 balance += (
@@ -1152,19 +1242,35 @@ def _join_multiline_body(lines: list[str], start_idx: int) -> tuple[list[tuple[i
                     + nxt.count("(")
                     - nxt.count(")")
                 )
-        out.append((line_no, " ".join(acc)))
+        out.append((line_no, col_no, " ".join(acc)))
         i += 1
     return out, i
 
 
 def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True) -> IRModule:
-    """Parse textual LLVM IR into an IRModule."""
+    """Parse textual LLVM IR into an IRModule with optional DWARF `!dbg` source locations."""
     functions: list[IRFunction] = []
     struct_arrays: dict[tuple[str, int], int] = {}
+    di_locs: dict[str, tuple[int, int]] = {}
+    di_vars: dict[str, str] = {}
     lines = text.splitlines()
 
-    # First pass: collect top-level struct fixed-size array field definitions
+    # First pass: collect struct fixed-array fields and `!DILocation` / `!DILocalVariable` nodes
     for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("!"):
+            lm = _DI_LOC_RE.match(stripped)
+            if lm:
+                di_locs[lm.group(1)] = (
+                    int(lm.group(2)),
+                    int(lm.group(3)) if lm.group(3) else 0,
+                )
+                continue
+            vm = _DI_VAR_RE.match(stripped)
+            if vm:
+                di_vars[vm.group(1)] = vm.group(2)
+                continue
+
         clean = _strip_metadata_and_comments(raw_line)
         sm = _STRUCT_DEF_RE.match(clean)
         if sm:
@@ -1209,11 +1315,14 @@ def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True
             entry_label = "entry"
             cur_bb = IRBlock(label=entry_label)
             blocks.append(cur_bb)
+            fn_var_names: dict[str, str] = {}
 
-            body_lines, end_idx = _join_multiline_body(lines, i + 1)
+            body_lines, end_idx = _join_multiline_body(
+                lines, i + 1, di_locs, di_vars, fn_var_names
+            )
             i = end_idx
 
-            for lno, joined_stmt in body_lines:
+            for lno, cno, joined_stmt in body_lines:
                 lm = _LABEL_RE.match(joined_stmt)
                 if lm and not joined_stmt.startswith(";"):
                     lbl = lm.group(1)
@@ -1225,9 +1334,21 @@ def parse_llvm_ir(text: str, source_file: str = "<memory>", promote: bool = True
                 else:
                     inst = _parse_inst(joined_stmt, lno, struct_arrays)
                     if inst is not None:
+                        if (
+                            inst.kind == "call"
+                            and inst.extra.get("callee", "").startswith("llvm.dbg.")
+                        ):
+                            continue
+                        inst.col_no = cno
                         cur_bb.insts.append(inst)
 
-            fn = IRFunction(name=fn_name, params=params, blocks=blocks, source_file=source_file)
+            fn = IRFunction(
+                name=fn_name,
+                params=params,
+                blocks=blocks,
+                source_file=source_file,
+                var_names=fn_var_names,
+            )
             if promote:
                 promote_ssa_and_selects(fn)
             else:
@@ -1243,7 +1364,7 @@ def compile_c_to_ir(
     opt_level: str = "unopt",
     wrapv: bool = True,
 ) -> IRModule:
-    """Compile a C source file to LLVM IR via clang and parse into IRModule.
+    """Compile a C source file to LLVM IR via clang (with `-g` line/variable debug info).
 
     Uses `-fwrapv` by default so signed C arithmetic models real two's-complement
     hardware execution rather than silently assuming `nsw` UB never occurs.
@@ -1252,7 +1373,7 @@ def compile_c_to_ir(
     if clang is None:
         raise RuntimeError("clang not found in PATH; install clang or pass .ll LLVM IR files")
     c_path = Path(c_path)
-    extra_flags = ["-fwrapv"] if wrapv else []
+    extra_flags = ["-g", "-fwrapv"] if wrapv else ["-g"]
     if opt_level == "unopt":
         cmd = [
             clang,

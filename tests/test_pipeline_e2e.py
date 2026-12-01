@@ -9,6 +9,7 @@ import subprocess
 
 from fistful.analyzer import StaticAnalyzer
 from fistful.codegen import export_c_header, export_rust_module, export_sarif
+from fistful.diagnostics import export_html_report, format_finding_rustc
 from fistful.llvm_parser import compile_c_to_ir, load_ir_file, parse_llvm_ir
 from fistful.pipeline import PipelineConfig, run_pipeline
 from fistful.tables import TableLibrary
@@ -346,3 +347,48 @@ entry:
     assert len(res.baseline.alarms) == 1
     assert len(res.deployed.alarms) == 0
     assert len(res.eliminated_alarms) == 1
+
+
+def test_rustc_diagnostics_source_mapping_sarif_and_html() -> None:
+    """Verify exact C line/column mapping, C variable names, proof witnesses, SARIF & HTML."""
+    align_c = BENCH_DIR / "allocator_align.c"
+    align_line_count = len(align_c.read_text(encoding="utf-8").splitlines())
+    res = run_pipeline([load_ir_file(align_c)], config=PipelineConfig(mode="max"))
+    assert len(res.eliminated_alarms) == 6
+
+    for item in res.eliminated_alarms:
+        # Must map to real C line inside allocator_align.c (<= 47), never .ll line (> 47)!
+        assert 1 <= item.line_no <= align_line_count
+        assert item.col_no > 0
+        assert not item.subject.startswith("%")
+        assert item.subject in ("aligned", "cleared")
+        assert len(item.witness_rules) >= 1
+        assert item.baseline_abstract_value != ""
+        rendered = format_finding_rustc(item)
+        assert f"allocator_align.c:{item.line_no}:{item.col_no}" in rendered
+        assert "fistful_check_aligned(" in rendered
+        assert "^" in rendered
+        assert "= baseline :" in rendered
+        assert "= witness  :" in rendered
+
+    sarif = export_sarif(res.deployed, include_proven=True)
+    results = sarif["runs"][0]["results"]
+    assert len(results) == len(res.deployed.safe_checks)
+    assert any(
+        "fistful_check_aligned" in r["locations"][0]["physicalLocation"]["region"]["snippet"]["text"]
+        and len(r["properties"].get("witnessRules", [])) >= 1
+        for r in results
+    )
+
+    bug_rep = StaticAnalyzer(library=res.library).analyze_modules(
+        [load_ir_file(BENCH_DIR / "true_bugs.c")]
+    )
+    bug_c_lines = len((BENCH_DIR / "true_bugs.c").read_text(encoding="utf-8").splitlines())
+    for bf in bug_rep.alarms:
+        assert 1 <= bf.line_no <= bug_c_lines
+
+    html_doc = export_html_report(res, bug_report=bug_rep)
+    assert "PROVEN SAFE" in html_doc
+    assert "TRUE BUG CAUGHT" in html_doc
+    assert "SMT WITNESS" in html_doc
+

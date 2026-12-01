@@ -61,23 +61,36 @@ class SafetyFinding:
     message: str
     expression: str
     abstract_value: str
+    col_no: int = 0
+    subject: str = ""
+    witness_rules: tuple[str, ...] = ()
+    baseline_abstract_value: str = ""
+    baseline_message: str = ""
 
     def alarm_key(self) -> str:
         """Stable location + obligation identity for alarm-set inclusion checks."""
         return f"{self.function}:{self.line_no}:{self.rule_id}:{self.expression}"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "rule_id": self.rule_id,
             "status": self.status,
             "source_file": self.source_file,
             "function": self.function,
             "line_no": self.line_no,
+            "col_no": self.col_no,
+            "subject": self.subject,
             "message": self.message,
             "expression": self.expression,
             "abstract_value": self.abstract_value,
+            "witness_rules": list(self.witness_rules),
             "alarm_key": self.alarm_key(),
         }
+        if self.baseline_abstract_value:
+            d["baseline_abstract_value"] = self.baseline_abstract_value
+        if self.baseline_message:
+            d["baseline_message"] = self.baseline_message
+        return d
 
 
 @dataclass
@@ -983,6 +996,8 @@ class StaticAnalyzer:
         cfg_facts: CFGFacts | None = None,
         def_block_map: dict[str, str] | None = None,
         at_alarm: bool = False,
+        witness_cache: dict[CacheKey, tuple[str, ...]] | None = None,
+        witness_sink: list[str] | None = None,
     ) -> DomainVal:
         """Figure 2 & Figure 3: demand-driven abstract value query with edge-sensitive phis."""
         w = val.width
@@ -995,6 +1010,10 @@ class StaticAnalyzer:
 
         ckey: CacheKey = (ctx_id, val.name, domain, depth)
         if ckey in cache and self.miner is None and self.profiler is None:
+            if witness_sink is not None and witness_cache is not None and ckey in witness_cache:
+                for ws in witness_cache[ckey]:
+                    if ws not in witness_sink:
+                        witness_sink.append(ws)
             return cache[ckey]
 
         result = domain_top(domain, w)
@@ -1007,6 +1026,8 @@ class StaticAnalyzer:
         inst = def_map.get(val.name)
         if inst is None:
             return result
+
+        local_witnesses: list[str] = []
 
         if inst.kind == "cast_width" and inst.args:
             src_v = inst.args[0]
@@ -1022,6 +1043,8 @@ class StaticAnalyzer:
                 cfg_facts=cfg_facts,
                 def_block_map=def_block_map,
                 at_alarm=at_alarm,
+                witness_cache=witness_cache,
+                witness_sink=local_witnesses,
             )
             casted = _cast_domain_width(
                 src_res,
@@ -1031,6 +1054,13 @@ class StaticAnalyzer:
             )
             result = domain_meet(result, casted)
             cache[ckey] = result
+            wtup = tuple(dict.fromkeys(local_witnesses))
+            if witness_cache is not None:
+                witness_cache[ckey] = wtup
+            if witness_sink is not None:
+                for ws in wtup:
+                    if ws not in witness_sink:
+                        witness_sink.append(ws)
             return result
 
         if inst.kind == "phi" and "incoming" in inst.extra:
@@ -1051,7 +1081,6 @@ class StaticAnalyzer:
                     and phi_bb is not None
                     and (pred_lbl, phi_bb) in cfg_facts.edge_facts
                 ):
-                    # Combine current path refinements with predecessor edge refinements
                     pred_env = dict(cfg_facts.edge_facts[(pred_lbl, phi_bb)])
                     for k_var, v_prod in block_facts.items():
                         if k_var != val.name:
@@ -1075,6 +1104,8 @@ class StaticAnalyzer:
                     cfg_facts=cfg_facts,
                     def_block_map=def_block_map,
                     at_alarm=at_alarm,
+                    witness_cache=witness_cache,
+                    witness_sink=local_witnesses,
                 )
                 acc = domain_join(acc, inc_res)
 
@@ -1092,11 +1123,20 @@ class StaticAnalyzer:
                         cfg_facts=cfg_facts,
                         def_block_map=def_block_map,
                         at_alarm=at_alarm,
+                        witness_cache=witness_cache,
+                        witness_sink=local_witnesses,
                     )
                     acc = domain_join(acc, inc_res)
 
             result = domain_meet(result, acc)
             cache[ckey] = result
+            wtup = tuple(dict.fromkeys(local_witnesses))
+            if witness_cache is not None:
+                witness_cache[ckey] = wtup
+            if witness_sink is not None:
+                for ws in wtup:
+                    if ws not in witness_sink:
+                        witness_sink.append(ws)
             return result
 
         if inst.kind != "op" or inst.op is None:
@@ -1118,6 +1158,8 @@ class StaticAnalyzer:
                 cfg_facts=cfg_facts,
                 def_block_map=def_block_map,
                 at_alarm=at_alarm,
+                witness_cache=witness_cache,
+                witness_sink=local_witnesses,
             )
             for a in inst.args
         )
@@ -1175,6 +1217,8 @@ class StaticAnalyzer:
                         cfg_facts=cfg_facts,
                         def_block_map=def_block_map,
                         at_alarm=at_alarm,
+                        witness_cache=witness_cache,
+                        witness_sink=local_witnesses,
                     )
                     for inp in tbl.pattern.inputs
                 )
@@ -1184,6 +1228,13 @@ class StaticAnalyzer:
                     if merged != final_result:
                         k = f"{domain.value}:{tbl.key}"
                         metrics.pattern_hits[k] = metrics.pattern_hits.get(k, 0) + 1
+                        in_fmt = ", ".join(str(v) for v in leaf_vals)
+                        w_entry = (
+                            f"[{domain.value} i{op_width}] {tbl.key}: "
+                            f"({in_fmt}) -> {merged} (seq {base_result})"
+                        )
+                        if w_entry not in local_witnesses:
+                            local_witnesses.append(w_entry)
                     final_result = merged
 
         if final_result != base_result and domain_leq(final_result, base_result):
@@ -1192,6 +1243,13 @@ class StaticAnalyzer:
             metrics.bits_added[domain.value] += gain
 
         cache[ckey] = final_result
+        wtup = tuple(dict.fromkeys(local_witnesses))
+        if witness_cache is not None:
+            witness_cache[ckey] = wtup
+        if witness_sink is not None:
+            for ws in wtup:
+                if ws not in witness_sink:
+                    witness_sink.append(ws)
         return final_result
 
     def query_product(
@@ -1205,6 +1263,8 @@ class StaticAnalyzer:
         cfg_facts: CFGFacts | None = None,
         def_block_map: dict[str, str] | None = None,
         at_alarm: bool = False,
+        witness_cache: dict[CacheKey, tuple[str, ...]] | None = None,
+        witness_sink: list[str] | None = None,
     ) -> ReducedProduct:
         kb = self._compute_domain(
             val,
@@ -1218,6 +1278,8 @@ class StaticAnalyzer:
             cfg_facts=cfg_facts,
             def_block_map=def_block_map,
             at_alarm=at_alarm,
+            witness_cache=witness_cache,
+            witness_sink=witness_sink,
         )
         ucr = self._compute_domain(
             val,
@@ -1231,6 +1293,8 @@ class StaticAnalyzer:
             cfg_facts=cfg_facts,
             def_block_map=def_block_map,
             at_alarm=at_alarm,
+            witness_cache=witness_cache,
+            witness_sink=witness_sink,
         )
         scr = self._compute_domain(
             val,
@@ -1244,6 +1308,8 @@ class StaticAnalyzer:
             cfg_facts=cfg_facts,
             def_block_map=def_block_map,
             at_alarm=at_alarm,
+            witness_cache=witness_cache,
+            witness_sink=witness_sink,
         )
         assert isinstance(kb, KnownBits)
         assert isinstance(ucr, UConstRange)
@@ -1264,14 +1330,18 @@ class StaticAnalyzer:
 
         # Track fixed-size stack buffers and pointer-offset GEP chains `(capacity, base_offset_val)`
         buffer_prov: dict[str, tuple[int, IRValue | None]] = {}
+        buffer_names: dict[str, str] = {}
         for bb in fn.blocks:
             for inst in bb.insts:
                 if inst.kind == "alloca" and inst.extra.get("is_array") and inst.result:
                     buffer_prov[inst.result] = (int(inst.extra["array_len"]), None)
+                    if inst.result in fn.var_names:
+                        buffer_names[inst.result] = fn.var_names[inst.result]
 
         for bb in fn.blocks:
             bfacts = cfg_facts.block_in.get(bb.label, {})
             cache: dict[CacheKey, DomainVal] = {}
+            w_cache: dict[CacheKey, tuple[str, ...]] = {}
             ctx_id = f"bb:{bb.label}"
             bb_unreachable = (
                 bb.label not in cfg_facts.reachable_blocks
@@ -1281,8 +1351,10 @@ class StaticAnalyzer:
             def qprod(
                 v: IRValue,
                 alarm_hook: bool = False,
+                witness_sink: list[str] | None = None,
                 _bfacts: dict[str, ReducedProduct] = bfacts,
                 _cache: dict[CacheKey, DomainVal] = cache,
+                _wcache: dict[CacheKey, tuple[str, ...]] = w_cache,
                 _ctx_id: str = ctx_id,
             ) -> ReducedProduct:
                 return self.query_product(
@@ -1295,6 +1367,8 @@ class StaticAnalyzer:
                     cfg_facts=cfg_facts,
                     def_block_map=def_block_map,
                     at_alarm=alarm_hook,
+                    witness_cache=None if alarm_hook else _wcache,
+                    witness_sink=witness_sink,
                 )
 
             for inst in bb.insts:
@@ -1308,11 +1382,14 @@ class StaticAnalyzer:
                     Op.SREM,
                 ):
                     dividend, divisor = inst.args[0], inst.args[1]
-                    prod = qprod(divisor)
+                    w_sink: list[str] = []
+                    prod = qprod(divisor, witness_sink=w_sink)
+                    div_lbl = fn.format_value(divisor)
+                    num_lbl = fn.format_value(dividend)
                     is_signed_div = inst.op in (Op.SDIV, Op.SDIV_EXACT, Op.SREM)
                     sdiv_ov_possible = False
                     if is_signed_div and inst.width > 0:
-                        div_a_prod = qprod(dividend)
+                        div_a_prod = qprod(dividend, witness_sink=w_sink)
                         smin_u = to_unsigned(signed_min(inst.width), inst.width)
                         neg1_u = bitmask(inst.width)
                         sdiv_ov_possible = div_a_prod.contains(smin_u) and prod.contains(neg1_u)
@@ -1332,18 +1409,24 @@ class StaticAnalyzer:
                             source_file=fn.source_file,
                             function=fn.name,
                             line_no=inst.line_no,
+                            col_no=inst.col_no,
+                            subject=div_lbl,
                             message=(
-                                f"Divisor {divisor} proven safe"
+                                f"Divisor `{div_lbl}` proven safe (non-zero)"
                                 if status == "safe"
                                 else (
                                     f"Potential signed division overflow (INT_MIN/-1)"
-                                    f" on {dividend}/{divisor}"
+                                    f" on `{num_lbl} / {div_lbl}`"
                                     if (prod.is_non_zero and sdiv_ov_possible)
-                                    else f"Potential division/remainder by zero: divisor {divisor} may be 0"
+                                    else (
+                                        f"Potential division/remainder by zero: "
+                                        f"divisor `{div_lbl}` may be 0"
+                                    )
                                 )
                             ),
                             expression=inst.raw,
                             abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
+                            witness_rules=tuple(w_sink),
                         )
                     )
 
@@ -1359,7 +1442,9 @@ class StaticAnalyzer:
                     Op.ASHR_EXACT,
                 ):
                     shamt = inst.args[1]
-                    prod = qprod(shamt)
+                    w_sink = []
+                    prod = qprod(shamt, witness_sink=w_sink)
+                    sh_lbl = fn.format_value(shamt)
                     if bb_unreachable or prod.is_bottom:
                         status = "unreachable"
                     elif prod.ucr.hi < inst.width:
@@ -1375,13 +1460,19 @@ class StaticAnalyzer:
                             source_file=fn.source_file,
                             function=fn.name,
                             line_no=inst.line_no,
+                            col_no=inst.col_no,
+                            subject=sh_lbl,
                             message=(
-                                f"Shift amount {shamt} proven in [0, {inst.width - 1}]"
+                                f"Shift amount `{sh_lbl}` proven in [0, {inst.width - 1}]"
                                 if status == "safe"
-                                else f"Potential oversized shift UB: {shamt} may be >= {inst.width}"
+                                else (
+                                    f"Potential oversized shift UB: `{sh_lbl}` "
+                                    f"may be >= {inst.width}"
+                                )
                             ),
                             expression=inst.raw,
                             abstract_value=f"KB={prod.kb} UCR={prod.ucr}",
+                            witness_rules=tuple(w_sink),
                         )
                     )
 
@@ -1393,21 +1484,29 @@ class StaticAnalyzer:
                     )
                     arr_len: int | None = inst.extra.get("array_len")
                     prior_off: IRValue | None = None
-                    if isinstance(base, SSARef) and base.name in buffer_prov:
-                        prov_len, prov_off = buffer_prov[base.name]
-                        if arr_len is None:
-                            arr_len = prov_len
-                            prior_off = prov_off
+                    buf_name: str | None = None
+                    if isinstance(base, SSARef):
+                        buf_name = buffer_names.get(base.name) or fn.var_names.get(base.name)
+                        if base.name in buffer_prov:
+                            prov_len, prov_off = buffer_prov[base.name]
+                            if arr_len is None:
+                                arr_len = prov_len
+                                prior_off = prov_off
 
                     if arr_len is not None and inst.result is not None and prior_off is None:
                         buffer_prov[inst.result] = (arr_len, idx_val)
+                        if buf_name is not None:
+                            buffer_names[inst.result] = buf_name
 
                     if arr_len is not None and idx_val.width > 0:
-                        prod = qprod(idx_val)
+                        w_sink = []
+                        prod = qprod(idx_val, witness_sink=w_sink)
+                        idx_lbl = fn.format_value(idx_val)
+                        buf_desc = f"`{buf_name}[{arr_len}]`" if buf_name else f"buffer[{arr_len}]"
                         outer_ok = True
                         for out_v in outer_indices:
                             if out_v.width > 0:
-                                op_out = qprod(out_v)
+                                op_out = qprod(out_v, witness_sink=w_sink)
                                 if not (
                                     op_out.is_bottom
                                     or (op_out.ucr.lo == 0 and op_out.ucr.hi == 0)
@@ -1416,7 +1515,7 @@ class StaticAnalyzer:
                                     break
 
                         if prior_off is not None and prior_off.width > 0:
-                            p_prev = qprod(prior_off)
+                            p_prev = qprod(prior_off, witness_sink=w_sink)
                             eff_s_lo = p_prev.scr.lo + prod.scr.lo
                             eff_s_hi = p_prev.scr.hi + prod.scr.hi
                             eff_u_hi = p_prev.ucr.hi + prod.ucr.hi
@@ -1458,16 +1557,19 @@ class StaticAnalyzer:
                                     source_file=fn.source_file,
                                     function=fn.name,
                                     line_no=inst.line_no,
+                                    col_no=inst.col_no,
+                                    subject=idx_lbl,
                                     message=(
-                                        f"Buffer index {idx_val} proven in [0, {arr_len - 1}]"
+                                        f"Index `{idx_lbl}` proven in [0, {arr_len - 1}] for {buf_desc}"
                                         if status == "safe"
                                         else (
-                                            f"Potential buffer out-of-bounds: index {idx_val} "
-                                            f"may exceed [0, {arr_len - 1}]"
+                                            f"Potential buffer out-of-bounds: index `{idx_lbl}` "
+                                            f"may exceed {buf_desc} bounds [0, {arr_len - 1}]"
                                         )
                                     ),
                                     expression=inst.raw,
                                     abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
+                                    witness_rules=tuple(w_sink),
                                 )
                             )
 
@@ -1477,7 +1579,9 @@ class StaticAnalyzer:
 
                     if callee == "fistful_assert" and len(inst.args) >= 1:
                         cond = inst.args[0]
-                        prod = qprod(cond)
+                        w_sink = []
+                        prod = qprod(cond, witness_sink=w_sink)
+                        cond_lbl = fn.format_value(cond)
                         if bb_unreachable or prod.is_bottom:
                             status = "unreachable"
                         elif prod.is_non_zero:
@@ -1493,25 +1597,30 @@ class StaticAnalyzer:
                                 source_file=fn.source_file,
                                 function=fn.name,
                                 line_no=inst.line_no,
+                                col_no=inst.col_no,
+                                subject=cond_lbl,
                                 message=(
-                                    f"Assertion {cond} statically proven true"
+                                    f"Assertion `{cond_lbl}` statically proven true"
                                     if status == "safe"
-                                    else f"Unproven assertion: {cond} may evaluate to 0"
+                                    else f"Unproven assertion: `{cond_lbl}` may evaluate to 0"
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"KB={prod.kb} UCR={prod.ucr}",
+                                witness_rules=tuple(w_sink),
                             )
                         )
 
                     elif callee == "fistful_check_aligned" and len(inst.args) >= 2:
                         addr, align_v = inst.args[0], inst.args[1]
-                        prod = qprod(addr)
-                        align_prod = qprod(align_v)
+                        w_sink = []
+                        prod = qprod(addr, witness_sink=w_sink)
+                        align_prod = qprod(align_v, witness_sink=w_sink)
+                        addr_lbl = fn.format_value(addr)
                         align_c = align_prod.ucr.constant_value or 0
                         align_desc = (
                             str(align_c)
                             if align_c > 0
-                            else f"{align_v} ({align_prod.ucr})"
+                            else f"`{fn.format_value(align_v)}` ({align_prod.ucr})"
                         )
                         if bb_unreachable or prod.is_bottom or align_prod.is_bottom:
                             status = "unreachable"
@@ -1532,28 +1641,33 @@ class StaticAnalyzer:
                                 source_file=fn.source_file,
                                 function=fn.name,
                                 line_no=inst.line_no,
+                                col_no=inst.col_no,
+                                subject=addr_lbl,
                                 message=(
-                                    f"Address/offset {addr} proven {align_desc}-byte aligned"
+                                    f"`{addr_lbl}` proven {align_desc}-byte aligned"
                                     if status == "safe"
                                     else (
-                                        f"Potential misalignment: {addr} not proven "
+                                        f"Potential misalignment: `{addr_lbl}` not proven "
                                         f"{align_desc}-byte aligned"
                                     )
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"KB={prod.kb} (tz={prod.kb.count_trailing_zeros()})",
+                                witness_rules=tuple(w_sink),
                             )
                         )
 
                     elif callee == "fistful_check_bounds" and len(inst.args) >= 2:
                         idx_v, lim_v = inst.args[0], inst.args[1]
-                        prod = qprod(idx_v)
-                        lim_prod = qprod(lim_v)
+                        w_sink = []
+                        prod = qprod(idx_v, witness_sink=w_sink)
+                        lim_prod = qprod(lim_v, witness_sink=w_sink)
+                        idx_lbl = fn.format_value(idx_v)
                         lim_const = lim_prod.ucr.constant_value
                         lim_desc = (
                             str(lim_const)
                             if lim_const is not None
-                            else f"{lim_v} ({lim_prod.ucr})"
+                            else f"`{fn.format_value(lim_v)}` ({lim_prod.ucr})"
                         )
                         rel_lt = _has_strict_unsigned_lt(
                             idx_v,
@@ -1577,19 +1691,24 @@ class StaticAnalyzer:
                                 source_file=fn.source_file,
                                 function=fn.name,
                                 line_no=inst.line_no,
+                                col_no=inst.col_no,
+                                subject=idx_lbl,
                                 message=(
-                                    f"Index {idx_v} proven < {lim_desc}"
+                                    f"Index `{idx_lbl}` proven < {lim_desc}"
                                     if status == "safe"
-                                    else f"Potential out-of-bounds: {idx_v} not proven < {lim_desc}"
+                                    else f"Potential out-of-bounds: `{idx_lbl}` not proven < {lim_desc}"
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"KB={prod.kb} UCR={prod.ucr} SCR={prod.scr}",
+                                witness_rules=tuple(w_sink),
                             )
                         )
 
                     elif callee == "fistful_check_nonneg" and len(inst.args) >= 1:
                         val_v = inst.args[0]
-                        prod = qprod(val_v)
+                        w_sink = []
+                        prod = qprod(val_v, witness_sink=w_sink)
+                        val_lbl = fn.format_value(val_v)
                         if bb_unreachable or prod.is_bottom:
                             status = "unreachable"
                         elif prod.scr.lo >= 0 or prod.kb.is_non_negative:
@@ -1605,13 +1724,16 @@ class StaticAnalyzer:
                                 source_file=fn.source_file,
                                 function=fn.name,
                                 line_no=inst.line_no,
+                                col_no=inst.col_no,
+                                subject=val_lbl,
                                 message=(
-                                    f"Value {val_v} proven non-negative"
+                                    f"Value `{val_lbl}` proven non-negative"
                                     if status == "safe"
-                                    else f"Value {val_v} may be negative"
+                                    else f"Value `{val_lbl}` may be negative"
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"KB={prod.kb} SCR={prod.scr}",
+                                witness_rules=tuple(w_sink),
                             )
                         )
 
@@ -1624,8 +1746,11 @@ class StaticAnalyzer:
                         and len(inst.args) >= 2
                     ):
                         a_v, b_v = inst.args[0], inst.args[1]
-                        pa = qprod(a_v)
-                        pb = qprod(b_v)
+                        w_sink = []
+                        pa = qprod(a_v, witness_sink=w_sink)
+                        pb = qprod(b_v, witness_sink=w_sink)
+                        a_lbl = fn.format_value(a_v)
+                        b_lbl = fn.format_value(b_v)
                         w = a_v.width
                         if bb_unreachable or pa.is_bottom or pb.is_bottom:
                             status = "unreachable"
@@ -1649,13 +1774,16 @@ class StaticAnalyzer:
                                 source_file=fn.source_file,
                                 function=fn.name,
                                 line_no=inst.line_no,
+                                col_no=inst.col_no,
+                                subject=f"{a_lbl} + {b_lbl}",
                                 message=(
-                                    f"Addition {a_v} + {b_v} proven overflow-free"
+                                    f"Addition `{a_lbl} + {b_lbl}` proven overflow-free"
                                     if status == "safe"
-                                    else f"Potential integer overflow in {a_v} + {b_v}"
+                                    else f"Potential integer overflow in `{a_lbl} + {b_lbl}`"
                                 ),
                                 expression=inst.raw,
                                 abstract_value=f"a=({pa.ucr},{pa.scr}) b=({pb.ucr},{pb.scr})",
+                                witness_rules=tuple(w_sink),
                             )
                         )
 

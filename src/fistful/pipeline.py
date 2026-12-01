@@ -11,7 +11,7 @@ Orchestrates:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 from typing import Any
 
@@ -229,15 +229,25 @@ def run_pipeline(
     deployed_analyzer = StaticAnalyzer(library=library, max_depth=cfg.max_depth)
     deployed_report = deployed_analyzer.analyze_modules(target_eval)
 
-    deployed_safe_keys = {
-        (f.source_file, f.function, f.line_no, f.rule_id, f.expression)
-        for f in deployed_report.safe_checks
+    baseline_by_key = {
+        (f.source_file, f.function, f.line_no, f.rule_id, f.expression): f
+        for f in baseline_report.findings
     }
-    eliminated = [
-        f
-        for f in baseline_report.alarms
-        if (f.source_file, f.function, f.line_no, f.rule_id, f.expression) in deployed_safe_keys
-    ]
+    enriched_deployed: list[SafetyFinding] = []
+    eliminated: list[SafetyFinding] = []
+    for df in deployed_report.findings:
+        site_key = (df.source_file, df.function, df.line_no, df.rule_id, df.expression)
+        bf = baseline_by_key.get(site_key)
+        if bf is not None:
+            df = replace(
+                df,
+                baseline_abstract_value=bf.abstract_value,
+                baseline_message=bf.message,
+            )
+            if bf.status == "alarm" and df.status == "safe":
+                eliminated.append(df)
+        enriched_deployed.append(df)
+    deployed_report.findings = enriched_deployed
 
     return PipelineResult(
         baseline=baseline_report,
